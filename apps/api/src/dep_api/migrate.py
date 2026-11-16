@@ -27,7 +27,7 @@ async def migrate(engine: AsyncEngine, settings: Settings) -> list[str]:
         await conn.execute(
             text("CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
         )
-        done = set((await conn.execute(text("SELECT name FROM schema_migrations"))).scalars())
+        done: set[str] = set((await conn.execute(text("SELECT name FROM schema_migrations"))).scalars())
         for path in sorted(settings.migrations_dir.glob("*.sql")):
             if path.name in done:
                 continue

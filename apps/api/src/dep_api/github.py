@@ -64,7 +64,7 @@ class GitHubApp:
         if resp.status_code == 404:
             return None
         _raise_for(resp)
-        return resp.json()["commit"]["sha"]
+        return str(resp.json()["commit"]["sha"])
 
     async def compare(self, owner: str, repo: str, base: str, head: str) -> dict[str, Any]:
         resp = await self._send("GET", f"/repos/{owner}/{repo}/compare/{base}...{head}")
@@ -78,7 +78,7 @@ class GitHubApp:
         )
         _raise_for(resp)
         pulls = resp.json()
-        return pulls[0]["html_url"] if pulls else None
+        return str(pulls[0]["html_url"]) if pulls else None
 
     async def create_pull_request(self, owner: str, repo: str, *, head: str, base: str, title: str, body: str) -> str:
         resp = await self._send(
@@ -87,7 +87,7 @@ class GitHubApp:
             json={"head": head, "base": base, "title": title, "body": body, "maintainer_can_modify": False},
         )
         _raise_for(resp)
-        return resp.json()["html_url"]
+        return str(resp.json()["html_url"])
 
 
 def _raise_for(resp: httpx.Response) -> None:

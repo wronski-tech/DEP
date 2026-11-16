@@ -1,0 +1,123 @@
+# PoC status: test evidence, limitations, resources
+
+Recorded 2026-11-16. "Live" means real services were used; "mocked" means a test double stood in.
+
+## Environment used for verification
+
+Hetzner servers were deliberately **not** touched (per the brief). Verification ran in an Amp orb:
+
+- PostgreSQL 17 and Redis 7.4 from `infrastructure/docker/docker-compose.dev.yml`.
+- API (uvicorn) and dispatcher (Node 24, `@ampcode/sdk` 0.1.0-20261112185908-g97703e7 with the pinned
+  CLI) as local processes, plus the full production Compose stack built from the Dockerfiles.
+- A **real Amp runner** started with the official command
+  `amp --no-tui --runner-id dep-orb-it --dir /tmp/ws/cookieonce --no-serve-cwd`, standing in for
+  `dep-cookieonce-cx23`. Its workspace was a clone of a small Node fixture repository whose `origin` was a
+  local bare git repository (not GitHub), with the DEP `pre-push` hook installed.
+
+## Amp SDK facts established before building
+
+Verified with the real SDK and real Amp threads, not assumed:
+
+1. `execute()` with `executor: "runner"`, `runnerId`, `runnerDir` runs the agent on the runner (it ran
+   `pwd` in the runner directory).
+2. Threads created by `execute()` are **archived when it finishes**, and an archived thread cannot be
+   continued (`This thread is archived and cannot be continued`). DEP always sets
+   `noArchiveAfterExecute: true`.
+3. Stream messages carry `session_id`; in every run it equalled the ID in the front matter of
+   `threads.markdown({ threadId })`. DEP still verifies this per thread before allowing continuation.
+4. `execute({ continue: id, executor: "runner", runnerId })` continues the thread with its context.
+5. Aborting `execute()` (AbortSignal) stops only the local CLI stream. **The runner turn keeps running**
+   (`sleep 300` stayed alive). The SDK has no cancel API. A message sent with `continue` is queued until the
+   in-flight turn ends; DEP uses that as a stop handshake.
+
+## Acceptance tests
+
+| # | Test | How it was verified | Result |
+| --- | --- | --- | --- |
+| 1 | API health checks | `tests/api` against real PostgreSQL/Redis; Compose healthchecks of the built images | ✅ |
+| 2 | MCP tool discovery | Official MCP Python client over Streamable HTTP lists exactly the seven tools; raw JSON-RPC in the Compose network | ✅ |
+| 3 | Authentication | Missing, wrong, and non-Bearer credentials get 401 (`tests/api`, and in the Compose network) | ✅ |
+| 4 | Task creation | Through MCP: row, event, and Redis wake-up written; invalid inputs rejected | ✅ |
+| 5 | Queue processing | Dispatcher tests with real PostgreSQL + Redis (a Redis push wakes the blocked loop); live runs; in the Compose stack the containerised dispatcher claimed a task on wake-up | ✅ |
+| 6 | Amp SDK connection | Live: SDK `execute()` against Amp from the orb. In the container, the pinned CLI ran and reached Amp (rejected the placeholder key, then DEP scheduled a retry). A container with a real key was not run | ✅ live from orb · container up to auth |
+| 7 | Remote runner execution | Live on the orb runner `dep-orb-it` (official runner command). **Not on hetzner-cx23** | ✅ orb runner · ⏳ cx23 |
+| 8 | Amp result persistence | Live: result, tests, branch, SHA, thread, messages, events stored; dispatcher tests cover all outcomes | ✅ |
+| 9 | Thread continuation | Live: same thread ID, same branch, new commit, and the agent recalled its previous turn | ✅ |
+| 10 | Failure recovery | Dispatcher tests (requeue, adopt, retry with backoff, lost ownership, timeout). Live: dispatcher SIGKILLed mid-run; the restarted dispatcher adopted the task after 60 s, Amp confirmed the runner turn stopped, task failed as `dispatcher_interrupted` without re-running | ✅ |
+| 11 | Duplicate task prevention | API tests (derived and explicit keys, conflicting reuse); six concurrent dispatchers claim once; DB index rejects a second active task; live retried tool call returned the same task | ✅ |
+| 12 | Git branch creation | Live: Amp created `dep/task-<id>`, ran the tests, committed, pushed; `git ls-remote` on the bare origin matched the reported SHA. Push guard hook tested with real git (main, other branches, delete, force all rejected). Against GitHub: not run | ✅ local git remote · ⏳ GitHub |
+| 13 | Pull request creation | PR worker against a mocked GitHub API: JWT signed and checked, branch/SHA/diff verification, existing PR reuse, no PR on failed verification, transient retry, no merge calls | ✅ mocked · ❌ live (blocked, see below) |
+| 14 | Cancellation | Dispatcher tests. Live: task cancelled while Amp ran `sleep 90`; stayed `cancelling` until the stop handshake confirmed the turn ended (100–120 s), then `cancelled` | ✅ |
+
+Commands and last results:
+
+```
+(cd apps/api && uv run pytest)                       21 passed
+mypy --strict apps/api/src/dep_api                   no issues (11 files)
+(cd apps/dispatcher && npx tsc --noEmit)             ok (strict)
+(cd apps/dispatcher && npm test)                     31 passed
+bash tests/runner/pre-push.test.sh                   6/6 ok
+tests/integration (live, orb runner, local origin)   3 passed in 196.66s
+install-runner.sh in ubuntu:24.04                    user/dirs/permissions/CLI/deploy key ok; refuses docker group; unit passes systemd-analyze verify
+docker compose build/up (production file)            4 services healthy; MCP and auth checked inside the network
+```
+
+## Blockers
+
+- **GitHub App and CookieOnce repository.** No GitHub App credentials were available and the CookieOnce
+  repository is not visible to the GitHub account connected to this environment, so branch push to GitHub
+  and PR creation were not run live. Needed: the repository (`OWNER/COOKIEONCE`), the App ID,
+  installation ID and private key (runbook 1.2), and the deploy key added (runbook 1.3). Then run
+  runbook step 5 with `DEP_IT_CREATE_PR=true`.
+- **Hetzner deployment.** Prepared, not executed, by instruction (runbook steps 2–4).
+- **Amp access tokens** for the dispatcher container and the runner (runbook step 0).
+
+## Known limitations
+
+- **Cancellation latency.** The SDK cannot interrupt a runner turn, so a running task becomes `cancelled`
+  only when the current turn ends (as long as the command Amp is running). The stop handshake costs one
+  short Amp turn. If the runner never confirms (offline), the task is cancelled with a warning and the
+  slot is freed.
+- **One active task, one workspace.** Enforced by a database index across the platform; raising the limit
+  needs a per-runner index and isolated workspaces (for example git worktrees per task). Tasks share
+  `/srv/amp-workspaces/cookieonce`; isolation relies on one task at a time plus the clean-workspace check
+  Amp performs first.
+- **Static bearer token.** OAuth 2.1 is prepared for (verifier interface) but not implemented. ChatGPT's
+  connector may require OAuth before it can connect.
+- **Runner credentials are visible to the agent** (runner Amp token and deploy key). Mitigated by
+  dedicated revocable credentials, single-repository scope, and the branch ruleset.
+- **Structured result is required.** A turn that ends without a valid `<dep-result>` block fails with
+  `invalid_result` even if Amp pushed work; the reviewer can continue the thread to fix it.
+- **Derived idempotency keys** make an identical request return the earlier task forever; send a new
+  `idempotency_key` to run the same prompt again.
+- **Progress** is reported as turns, tool calls, last tool, and last activity time, not a percentage.
+  Event text is truncated to 1,000 characters and reports to 20,000.
+- **Dispatcher restarts** during a run leave the task `running` until its heartbeat is 60 s stale; then it
+  is adopted and stopped, never re-run automatically.
+- The Amp SDK passes the dispatcher's whole environment to its local CLI subprocess (including the
+  database URL); it stays inside the dispatcher container.
+- `zod` advisory via `@ampcode/sdk` (see docs/security.md).
+
+## Resource requirements
+
+Measured in the orb:
+
+| Component | Idle | During an Amp run |
+| --- | --- | --- |
+| api container | 98 MiB | unchanged (requests are short) |
+| dispatcher container | 54 MiB | ~280–300 MB RSS including the Amp CLI subprocess (measured as processes) |
+| postgres container | 36 MiB | — |
+| redis container | 3 MiB | — |
+| Amp runner process (cx23) | ~170 MB RSS | plus whatever CookieOnce's tests use |
+
+Estimates for production:
+
+- **cx33 control plane:** about 200 MiB idle and under 600 MiB during a run; Compose limits cap DEP at
+  1.8 GiB. CPU is negligible except image builds. Database growth is small: 8 tasks with 101 events used
+  8 MB including the empty schema; budget well under 1 GB per year at PoC volumes.
+- **cx23 runner:** the runner process (~170 MB) plus the project's build and test processes; the systemd
+  unit caps the runner at 2 GiB and 1.5 CPUs to protect staging apps. Disk: one CookieOnce clone plus
+  dependencies.
+- **Network:** outbound HTTPS to ampcode.com from the dispatcher and the runner; SSH or HTTPS to
+  GitHub from the runner; HTTPS to api.github.com from the API.
+- **Amp usage** is billed per thread; each cancellation adds one short stop turn.

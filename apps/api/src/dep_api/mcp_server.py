@@ -1,6 +1,7 @@
 """MCP tool definitions. Each tool validates its input and delegates to TaskService."""
 
 import uuid
+from collections.abc import Coroutine
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -33,7 +34,7 @@ findings to the same Amp thread with continue_amp_thread. DEP never merges to ma
 def build_mcp(service: TaskService) -> MCPServer:
     mcp = MCPServer("dep", title="Dev Engineering Platform", instructions=INSTRUCTIONS, version="0.1.0")
 
-    async def call(coro: Any) -> dict[str, Any]:
+    async def call(coro: Coroutine[Any, Any, dict[str, Any]]) -> dict[str, Any]:
         try:
             return await coro
         except TaskError as exc:

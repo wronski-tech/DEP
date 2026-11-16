@@ -1,0 +1,24 @@
+#!/bin/sh
+# DEP pre-push hook for the runner workspace. Allows only fast-forward pushes of dep/task-* branches.
+# This is a guard rail against agent mistakes, not a security boundary (git push --no-verify skips it):
+# the enforcing control is the GitHub ruleset on the default branch (docs/runbook.md).
+zero=0000000000000000000000000000000000000000
+status=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+	case "$remote_ref" in
+	refs/heads/dep/task-*) ;;
+	*)
+		echo "DEP: push to $remote_ref rejected; only dep/task-* branches may be pushed" >&2
+		status=1
+		continue
+		;;
+	esac
+	if [ "$local_sha" = "$zero" ]; then
+		echo "DEP: deleting $remote_ref is not allowed" >&2
+		status=1
+	elif [ "$remote_sha" != "$zero" ] && ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+		echo "DEP: non-fast-forward push to $remote_ref rejected" >&2
+		status=1
+	fi
+done
+exit $status

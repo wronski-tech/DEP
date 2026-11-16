@@ -251,22 +251,55 @@ describe('failure recovery and retries', () => {
 		assert.ok(row.agent_thread_id, 'thread reference kept for review and continuation')
 	})
 
-	test('recovers tasks left by a dead dispatcher', async () => {
-		const neverStarted = await insertTask(pool, projectId)
-		const started = await insertTask(pool, projectId, { idempotency_key: 'started' })
+	test('requeues or cancels dead runs that never reached Amp', async () => {
+		const retry = await insertTask(pool, projectId)
+		const exhausted = await insertTask(pool, projectId, { idempotency_key: 'exhausted', max_attempts: 1 })
 		const cancelling = await insertTask(pool, projectId, { idempotency_key: 'cancelling' })
-		// Simulate a crash: the rows stay "running" with an old heartbeat. Bypass the single-active
-		// index by recovering them one at a time.
-		for (const [id, extra] of [[neverStarted, ''], [started, ', amp_started_at = now()'], [cancelling, '']] as const) {
-			const status = id === cancelling ? 'cancelling' : 'running'
-			await pool.query(`UPDATE tasks SET status = $2, attempts = 1, claimed_by = 'dead', heartbeat_at = now() - interval '5 minutes'${extra} WHERE id = $1`, [id, status])
-			assert.equal(await dispatcher(pool, new FakeAmp(async function* () {})).recoverStale(), 1)
+		const amp = new FakeAmp(async function* () {})
+		// One at a time: the single-active index allows only one running task.
+		for (const [id, status] of [[retry, 'running'], [exhausted, 'running'], [cancelling, 'cancelling']] as const) {
+			await pool.query(`UPDATE tasks SET status = $2, attempts = 1, claimed_by = 'dead', heartbeat_at = now() - interval '5 minutes' WHERE id = $1`, [id, status])
+			assert.equal(await dispatcher(pool, amp).recoverStale(), 1)
 		}
 		assert.deepEqual(
-			[(await task(pool, neverStarted)).status, (await task(pool, started)).status, (await task(pool, cancelling)).status],
+			[(await task(pool, retry)).status, (await task(pool, exhausted)).status, (await task(pool, cancelling)).status],
 			['queued', 'failed', 'cancelled'],
 		)
-		assert.equal((await task(pool, started)).error.code, 'dispatcher_interrupted')
+		assert.equal(amp.calls.length, 0, 'no stop message for runs that never reached Amp')
+	})
+
+	test('adopts a dead run that reached Amp and frees the slot only after the runner turn stopped', async () => {
+		const root = await insertTask(pool, projectId)
+		const next = await insertTask(pool, projectId, { idempotency_key: 'next' })
+		let claimDuringStop: unknown = 'not attempted'
+		const amp = new FakeAmp(async function* (call) {
+			yield system()
+			if (call.options?.continue) {
+				assert.match(call.prompt as string, /interrupted/)
+				claimDuringStop = await dispatcher(pool, amp).claim()
+				yield success('STOPPED')
+				return
+			}
+			await untilAborted(call.signal!)
+		})
+		const first = dispatcher(pool, amp)
+		const firstRun = first.runOnce()
+		while (!(await task(pool, root)).amp_started_at) await new Promise((r) => setTimeout(r, 20))
+		// Simulate the first dispatcher dying: its claim goes stale. (Its next heartbeat notices it lost
+		// the task and stops without writing.)
+		await pool.query(`UPDATE tasks SET claimed_by = 'dead-worker', heartbeat_at = now() - interval '5 minutes' WHERE id = $1`, [root])
+		await firstRun
+
+		const second = dispatcher(pool, amp)
+		assert.equal(await second.recoverStale(), 1)
+		const row = await task(pool, root)
+		assert.equal(row.status, 'failed')
+		assert.equal(row.error.code, 'dispatcher_interrupted')
+		assert.match(row.error.message, /Amp confirmed the runner turn stopped/)
+		assert.equal(amp.calls[1]!.options!.continue, THREAD)
+		assert.equal(claimDuringStop, null)
+		assert.equal((await task(pool, next)).status, 'queued')
+		assert.equal(row.attempts, 1, 'never re-run automatically')
 	})
 
 	test('leaves tasks with a fresh heartbeat alone', async () => {
@@ -280,12 +313,17 @@ describe('failure recovery and retries', () => {
 		const id = await insertTask(pool, projectId)
 		const amp = new FakeAmp(async function* (call) {
 			yield system()
+			if (call.options?.continue) {
+				yield success('STOPPED')
+				return
+			}
 			await untilAborted(call.signal!)
 		})
 		await dispatcher(pool, amp, config({}, { taskTimeoutMinutes: 0.003 })).runOnce()
 		const row = await task(pool, id)
 		assert.equal(row.status, 'failed')
 		assert.equal(row.error.code, 'timeout')
+		assert.match(amp.calls[1]!.prompt as string, /timed out/)
 	})
 })
 
@@ -312,10 +350,21 @@ describe('duplicate execution prevention', () => {
 })
 
 describe('cancellation', () => {
-	test('cancelling a running task aborts the Amp run', async () => {
+	test('cancelling aborts the run and holds the slot until the runner turn has stopped', async () => {
 		const id = await insertTask(pool, projectId, { create_pull_request: true })
+		const other = await insertTask(pool, projectId, { idempotency_key: 'next-task' })
 		let aborted = false
+		let claimDuringStop: unknown = 'not attempted'
 		const amp = new FakeAmp(async function* (call) {
+			if (call.options?.continue) {
+				// The stop message: Amp answers only after the in-flight turn ended.
+				assert.match(call.prompt as string, /cancelled\. Stop working now/)
+				assert.equal((await task(pool, id)).stage, 'stopping_remote_turn')
+				claimDuringStop = await dispatcher(pool, amp).claim()
+				yield system()
+				yield success('STOPPED')
+				return
+			}
 			yield system()
 			await pool.query(`UPDATE tasks SET status = 'cancelling' WHERE id = $1`, [id])
 			await untilAborted(call.signal!, () => {
@@ -325,12 +374,40 @@ describe('cancellation', () => {
 		await dispatcher(pool, amp).runOnce()
 		const row = await task(pool, id)
 		assert.equal(aborted, true)
-		assert.equal(row.status, 'cancelled')
-		assert.equal(row.pr_status, 'skipped')
-		assert.ok((await eventTypes(pool, id)).includes('task.cancelled'))
+		assert.equal(amp.calls.length, 2)
+		assert.equal(amp.calls[1]!.options!.continue, THREAD)
+		assert.equal(claimDuringStop, null, 'no other task starts while the cancelled turn may still run')
+		assert.deepEqual([row.status, row.pr_status, row.error.message], ['cancelled', 'skipped', 'cancelled by request'])
+		assert.deepEqual((await eventTypes(pool, id)).slice(-3), ['amp.stop_requested', 'amp.remote_turn_stopped', 'task.cancelled'])
+		assert.equal((await task(pool, other)).status, 'queued')
 	})
 
-	test('stop() during a run fails the task with the thread reference instead of retrying it', async () => {
+	test('a cancelled task says so when the runner never confirmed the stop', async () => {
+		const id = await insertTask(pool, projectId)
+		const amp = new FakeAmp(async function* (call) {
+			if (call.options?.continue) throw new Error('runner offline')
+			yield system()
+			await pool.query(`UPDATE tasks SET status = 'cancelling' WHERE id = $1`, [id])
+			await untilAborted(call.signal!)
+		})
+		await dispatcher(pool, amp).runOnce()
+		const row = await task(pool, id)
+		assert.equal(row.status, 'cancelled')
+		assert.match(row.error.message, /did not confirm/)
+	})
+
+	test('a task cancelled before Amp started needs no stop message', async () => {
+		const id = await insertTask(pool, projectId)
+		const amp = new FakeAmp(async function* (call) {
+			await pool.query(`UPDATE tasks SET status = 'cancelling' WHERE id = $1`, [id])
+			await untilAborted(call.signal!)
+		})
+		await dispatcher(pool, amp).runOnce()
+		assert.equal((await task(pool, id)).status, 'cancelled')
+		assert.equal(amp.calls.length, 1)
+	})
+
+	test('stop() during a run leaves the task claimed for adoption after restart', async () => {
 		const id = await insertTask(pool, projectId)
 		let d: any
 		const amp = new FakeAmp(async function* (call) {
@@ -341,8 +418,8 @@ describe('cancellation', () => {
 		d = dispatcher(pool, amp)
 		await d.runOnce()
 		const row = await task(pool, id)
-		assert.equal(row.status, 'failed')
-		assert.equal(row.error.code, 'dispatcher_shutdown')
-		assert.ok(row.agent_thread_id)
+		assert.equal(row.status, 'running', 'not marked finished while the runner may still be working')
+		assert.equal(row.claimed_by, d.deps.config.workerId)
+		assert.equal(amp.calls.length, 1)
 	})
 })

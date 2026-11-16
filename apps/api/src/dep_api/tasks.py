@@ -256,7 +256,7 @@ class TaskService:
         note = (
             "cancelled before execution"
             if row.status == "cancelled"
-            else "cancellation requested; the dispatcher stops the Amp run within a few seconds"
+            else "cancellation requested; the task stays 'cancelling' until the runner confirms the Amp turn has stopped"
         )
         return {"task_id": str(task_id), "status": row.status, "cancelled": row.status == "cancelled", "note": note}
 

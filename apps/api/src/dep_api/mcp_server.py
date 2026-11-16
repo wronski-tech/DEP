@@ -107,7 +107,11 @@ def build_mcp(service: TaskService) -> MCPServer:
     ) -> dict[str, Any]:
         return await call(service.list_events(task_id, after_seq, limit))
 
-    @mcp.tool(description="Cancel a queued or running task. Running tasks stop within a few seconds.")
+    @mcp.tool(
+        description="Cancel a queued or running task. A queued task is cancelled at once. A running task becomes "
+        "'cancelling': DEP stops following the run and asks Amp to stop, and marks it 'cancelled' once the runner "
+        "confirms the turn ended (that can take as long as the command Amp is running)."
+    )
     async def cancel_amp_task(task_id: TaskId) -> dict[str, Any]:
         return await call(service.cancel(task_id))
 

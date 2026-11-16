@@ -4,12 +4,14 @@ import path from 'node:path'
 export interface Templates {
 	task: string
 	continue: string
+	stop: string
 }
 
 export function loadTemplates(dir: string): Templates {
 	return {
 		task: readFileSync(path.join(dir, 'task.md'), 'utf8'),
 		continue: readFileSync(path.join(dir, 'continue.md'), 'utf8'),
+		stop: readFileSync(path.join(dir, 'stop.md'), 'utf8'),
 	}
 }
 

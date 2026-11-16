@@ -99,44 +99,71 @@ export class Dispatcher {
 		this.current?.abort('shutdown' satisfies AbortReason)
 	}
 
-	/** Returns tasks whose dispatcher died to a safe state. Runs that already reached Amp are not retried. */
+	/**
+	 * Returns tasks whose dispatcher died to a safe state. A run that never reached Amp is requeued (or
+	 * failed after max_attempts). A run that did reach Amp may still be working on the runner, so this
+	 * dispatcher adopts it, keeps the active-task slot, and finishes it only after the stop handshake.
+	 */
 	async recoverStale(): Promise<number> {
-		const { rows } = await this.deps.pool.query<{ task_id: string }>(
+		const { rows } = await this.deps.pool.query<{ id: string; next: string }>(
 			`WITH stale AS (
 				SELECT id, CASE
+					WHEN amp_started_at IS NOT NULL THEN 'adopt'
 					WHEN status = 'cancelling' THEN 'cancelled'
-					WHEN amp_started_at IS NULL AND attempts < max_attempts THEN 'queued'
+					WHEN attempts < max_attempts THEN 'queued'
 					ELSE 'failed' END AS next
 				FROM tasks
 				WHERE status IN ('running', 'cancelling') AND heartbeat_at < now() - ($1::int * interval '1 millisecond')
 				FOR UPDATE SKIP LOCKED
-			), upd AS (
-				UPDATE tasks t SET
-					status = s.next,
-					stage = CASE s.next WHEN 'failed' THEN 'interrupted' ELSE s.next END,
-					claimed_by = NULL, heartbeat_at = NULL,
-					finished_at = CASE WHEN s.next = 'queued' THEN NULL ELSE now() END,
-					error = CASE WHEN s.next = 'failed' THEN $2::jsonb ELSE t.error END,
-					pr_status = CASE WHEN s.next <> 'queued' AND t.create_pull_request THEN 'skipped' ELSE t.pr_status END,
-					updated_at = now()
-				FROM stale s WHERE t.id = s.id
-				RETURNING t.id, t.status
 			)
-			INSERT INTO task_events (task_id, type, data)
-			SELECT id, 'task.recovered', jsonb_build_object('status', status) FROM upd
-			RETURNING task_id`,
+			UPDATE tasks t SET
+				status = CASE s.next WHEN 'adopt' THEN t.status ELSE s.next END,
+				stage = CASE s.next WHEN 'adopt' THEN 'recovering' ELSE s.next END,
+				claimed_by = CASE s.next WHEN 'adopt' THEN $2 END,
+				heartbeat_at = CASE s.next WHEN 'adopt' THEN now() END,
+				finished_at = CASE WHEN s.next IN ('cancelled', 'failed') THEN now() END,
+				error = CASE WHEN s.next = 'failed' THEN $3::jsonb ELSE t.error END,
+				pr_status = CASE WHEN s.next IN ('cancelled', 'failed') AND t.create_pull_request THEN 'skipped' ELSE t.pr_status END,
+				updated_at = now()
+			FROM stale s WHERE t.id = s.id
+			RETURNING t.id, s.next`,
 			[
 				this.deps.config.staleAfterMs,
-				JSON.stringify({
-					code: 'dispatcher_interrupted',
-					message:
-						'The dispatcher stopped while Amp was running. The Amp thread may have kept working; ' +
-						'review it and use continue_amp_thread instead of starting the task again.',
-				}),
+				this.deps.config.workerId,
+				JSON.stringify({ code: 'dispatcher_interrupted', message: 'the dispatcher stopped before Amp started; retries exhausted' }),
 			],
 		)
-		if (rows.length > 0) this.deps.log.warn('recovered stale tasks', { task_ids: rows.map((r) => r.task_id) })
+		for (const row of rows) await this.event(row.id, 'task.recovered', { action: row.next, worker: this.deps.config.workerId })
+		if (rows.length > 0) this.deps.log.warn('recovered stale tasks', { tasks: rows })
+		for (const row of rows.filter((r) => r.next === 'adopt')) await this.finishInterrupted(row.id)
 		return rows.length
+	}
+
+	private async finishInterrupted(taskId: string): Promise<void> {
+		const { pool } = this.deps
+		const task = (
+			await pool.query<TaskRow & { status: string; amp_thread_id: string | null }>(
+				`SELECT t.*, th.amp_thread_id FROM tasks t LEFT JOIN agent_threads th ON th.id = t.agent_thread_id WHERE t.id = $1`,
+				[taskId],
+			)
+		).rows[0]!
+		const project = (await pool.query<ProjectRow>('SELECT * FROM projects WHERE id = $1', [task.project_id])).rows[0]!
+		const wasCancelling = task.status === 'cancelling'
+		const stopped = task.amp_thread_id ? await this.stopRemoteTurn(task, project, task.amp_thread_id, wasCancelling ? 'cancelled' : 'interrupted') : false
+		const note = stopped ? 'Amp confirmed the runner turn stopped' : 'the runner did not confirm that the Amp turn stopped; check the thread before starting new work'
+		if (wasCancelling) {
+			await this.finish(task, { status: 'cancelled', stage: 'cancelled', error: { code: 'cancelled', message: `cancelled by request; ${note}` }, ...prSkip(task) })
+			return
+		}
+		await this.finish(task, {
+			status: 'failed',
+			stage: 'interrupted',
+			error: {
+				code: 'dispatcher_interrupted',
+				message: `The dispatcher stopped while Amp was running (${note}). Review the thread and use continue_amp_thread instead of starting the task again.`,
+			},
+			...prSkip(task),
+		})
 	}
 
 	/** Atomically moves the oldest queued task to running. Returns null when the queue is empty or a task is active. */
@@ -293,21 +320,24 @@ export class Dispatcher {
 		}
 
 		const started = threadRowId !== null && threadId !== null
-		if (reason === 'cancel') {
-			await this.finish(task, { status: 'cancelled', stage: 'cancelled', error: { code: 'cancelled', message: 'cancelled by request' }, ...prSkip(task) })
-		} else if (reason === 'timeout') {
-			await this.finish(task, { status: 'failed', stage: 'timed_out', error: { code: 'timeout', message: `no result within ${config.policy.taskTimeoutMinutes} minutes` }, ...prSkip(task) })
+		if (reason === 'cancel' || reason === 'timeout') {
+			// Aborting only stops this process's stream; the turn keeps running on the runner. Hold the
+			// active-task slot until Amp confirms the turn ended, so the next task never shares the workspace.
+			const stopped = started && threadId ? await this.stopRemoteTurn(task, project, threadId, reason === 'cancel' ? 'cancelled' : 'timed out') : true
+			const note = stopped ? '' : '; the runner did not confirm that the Amp turn stopped, check the thread before starting new work'
+			if (reason === 'cancel') {
+				await this.finish(task, { status: 'cancelled', stage: 'cancelled', error: { code: 'cancelled', message: `cancelled by request${note}` }, ...prSkip(task) })
+			} else {
+				await this.finish(task, { status: 'failed', stage: 'timed_out', error: { code: 'timeout', message: `no result within ${config.policy.taskTimeoutMinutes} minutes${note}` }, ...prSkip(task) })
+			}
 		} else if (reason === 'thread_mismatch') {
 			await this.finish(task, { status: 'failed', stage: 'failed', error: { code: 'thread_mismatch', message: `Amp continued ${threadId}, not ${expectedThreadId}` }, ...prSkip(task) })
 		} else if (reason === 'shutdown' && !started) {
 			await this.retryOrFail(task, { code: 'dispatcher_shutdown', message: 'dispatcher stopped before Amp started' })
 		} else if (reason === 'shutdown') {
-			await this.finish(task, {
-				status: 'failed',
-				stage: 'interrupted',
-				error: { code: 'dispatcher_shutdown', message: 'dispatcher stopped during the Amp run; review the thread and use continue_amp_thread' },
-				...prSkip(task),
-			})
+			// The turn may still be running on the runner. Leave the task claimed: once its heartbeat is
+			// stale, the next dispatcher adopts it and runs the stop handshake (recoverStale).
+			log.warn('shutting down during an Amp run; the task will be recovered after restart', ctx)
 		} else if (result) {
 			await this.finish(task, this.evaluate(task, branch, result))
 		} else if (runError && !started) {
@@ -375,7 +405,48 @@ export class Dispatcher {
 		}
 	}
 
-	private async heartbeat(task: TaskRow, controller: AbortController): Promise<void> {
+	/**
+	 * Sends a stop message to the thread. Amp queues it until the in-flight turn ends, so its result
+	 * doubles as confirmation that the runner is no longer working in the workspace.
+	 */
+	private async stopRemoteTurn(task: TaskRow, project: ProjectRow, threadId: string, reason: string): Promise<boolean> {
+		const { config, amp } = this.deps
+		await this.stage(task, 'stopping_remote_turn')
+		await this.event(task.id, 'amp.stop_requested', { amp_thread_id: threadId })
+		const controller = new AbortController()
+		this.current = controller
+		const heartbeat = setInterval(() => void this.heartbeat(task, controller, false), config.heartbeatMs)
+		const timeout = setTimeout(() => controller.abort('timeout' satisfies AbortReason), config.policy.taskTimeoutMinutes * 60_000)
+		try {
+			const run = executeOptions({
+				prompt: render(this.deps.templates.stop, { reason }),
+				mode: task.mode,
+				runnerId: project.runner_id,
+				runnerDir: project.runner_dir,
+				visibility: config.visibility,
+				title: '',
+				labels: [],
+				continueThreadId: threadId,
+				signal: controller.signal,
+			})
+			for await (const message of amp.execute(run)) {
+				if (message.type === 'result') {
+					await this.event(task.id, 'amp.remote_turn_stopped', { amp_thread_id: threadId })
+					return true
+				}
+			}
+			return false
+		} catch (error) {
+			this.deps.log.warn('could not confirm that the remote turn stopped', { task_id: task.id, error: errorMessage(error) })
+			return false
+		} finally {
+			clearInterval(heartbeat)
+			clearTimeout(timeout)
+			this.current = null
+		}
+	}
+
+	private async heartbeat(task: TaskRow, controller: AbortController, abortOnCancel = true): Promise<void> {
 		try {
 			const { rows } = await this.deps.pool.query<{ status: string }>(
 				`UPDATE tasks SET heartbeat_at = now() WHERE id = $1 AND claimed_by = $2 AND status IN ('running', 'cancelling') RETURNING status`,
@@ -383,7 +454,7 @@ export class Dispatcher {
 			)
 			this.touchAlive()
 			if (rows.length === 0) controller.abort('lost' satisfies AbortReason)
-			else if (rows[0]!.status === 'cancelling') controller.abort('cancel' satisfies AbortReason)
+			else if (abortOnCancel && rows[0]!.status === 'cancelling') controller.abort('cancel' satisfies AbortReason)
 		} catch (error) {
 			this.deps.log.warn('heartbeat failed', { task_id: task.id, error: errorMessage(error) })
 		}

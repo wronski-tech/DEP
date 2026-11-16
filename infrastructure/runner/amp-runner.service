@@ -1,0 +1,50 @@
+# Amp Remote Runner for DEP on hetzner-cx23-helsinki.
+# Installed by infrastructure/runner/install-runner.sh to /etc/systemd/system/amp-runner.service.
+[Unit]
+Description=Amp Remote Runner for DEP (dep-cookieonce-cx23)
+Documentation=https://ampcode.com/docs/cli/runners
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amp-runner
+Group=amp-runner
+WorkingDirectory=/srv/amp-workspaces/cookieonce
+# AMP_API_KEY: a dedicated, revocable Amp access token for this runner (not the dispatcher's).
+# The file is root:amp-runner 0640. Threads on the runner inherit this environment; see docs/security.md.
+EnvironmentFile=/etc/amp-runner/runner.env
+Environment=HOME=/var/lib/amp-runner
+Environment=PATH=/var/lib/amp-runner/.local/bin:/var/lib/amp-runner/.amp/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/var/lib/amp-runner/.local/bin/amp --no-tui --runner-id dep-cookieonce-cx23 --dir /srv/amp-workspaces/cookieonce --no-serve-cwd
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=60
+KillMode=mixed
+
+# Hardening: no privilege escalation, read-only OS, writable only where the runner works.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/amp-runner /srv/amp-workspaces
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0027
+
+# Leave room for the staging apps on this 2 vCPU / 3.7 GB host.
+CPUQuota=150%
+MemoryHigh=1536M
+MemoryMax=2G
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

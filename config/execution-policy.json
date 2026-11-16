@@ -1,0 +1,12 @@
+{
+  "allowedRunners": [
+    {
+      "runnerId": "dep-cookieonce-cx23",
+      "runnerDirs": ["/srv/amp-workspaces/cookieonce"]
+    }
+  ],
+  "allowedModes": ["low", "medium", "high", "ultra"],
+  "maxPromptChars": 20000,
+  "taskTimeoutMinutes": 90,
+  "branchPrefix": "dep/task-"
+}

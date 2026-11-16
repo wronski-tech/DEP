@@ -1,0 +1,348 @@
+// Acceptance tests 5, 8, 9, 10, 11, 12 (prompt/branch contract) and 14 for the dispatcher,
+// with a real PostgreSQL and Redis and a scripted fake of the Amp SDK.
+
+import assert from 'node:assert/strict'
+import { after, before, beforeEach, describe, test } from 'node:test'
+import {
+	FakeAmp, RUNNER_DIR, RUNNER_ID, THREAD, REDIS_URL, assistantTool, config, createClient, createDatabase, depBlock,
+	dispatcher, eventTypes, insertTask, pushed, resetData, success, system, task, untilAborted,
+} from './helpers.ts'
+
+let pool: any
+let projectId: string
+
+before(async () => {
+	pool = await createDatabase()
+})
+after(async () => {
+	await pool.end()
+})
+beforeEach(async () => {
+	projectId = await resetData(pool)
+})
+
+describe('queue processing and result persistence', () => {
+	test('runs a queued task on the configured runner and persists the result', async () => {
+		const id = await insertTask(pool, projectId, { create_pull_request: true, mode: 'high' })
+		const branch = `dep/task-${id}`
+		const amp = new FakeAmp(async function* () {
+			yield system()
+			yield assistantTool('shell_command')
+			yield success(pushed(branch))
+		})
+
+		assert.equal(await dispatcher(pool, amp).runOnce(), true)
+
+		const opts = amp.calls[0]!.options!
+		assert.deepEqual(
+			{ executor: opts.executor, runnerId: opts.runnerId, runnerDir: opts.runnerDir, mode: opts.mode, noArchive: opts.noArchiveAfterExecute, continue: opts.continue },
+			{ executor: 'runner', runnerId: RUNNER_ID, runnerDir: RUNNER_DIR, mode: 'high', noArchive: true, continue: undefined },
+		)
+		const prompt = amp.calls[0]!.prompt as string
+		assert.match(prompt, new RegExp(`git checkout -B ${branch} origin/main`))
+		assert.match(prompt, new RegExp(`git push -u origin ${branch}`))
+		assert.match(prompt, /run `npm test`/)
+		assert.match(prompt, /Add a footer with the copyright year\./)
+
+		const row = await task(pool, id)
+		assert.equal(row.status, 'succeeded')
+		assert.equal(row.branch, branch)
+		assert.equal(row.commit_sha, 'a'.repeat(40))
+		assert.equal(row.pr_status, 'pending')
+		assert.equal(row.stage, 'awaiting_pull_request')
+		assert.equal(row.result.outcome, 'changes_pushed')
+		assert.deepEqual(row.result.tests, { command: 'npm test', passed: true, summary: '12 passed' })
+		assert.equal(row.progress.tool_calls, 1)
+		assert.equal(row.claimed_by, null)
+
+		const thread = (await pool.query('SELECT * FROM agent_threads WHERE id = $1', [row.agent_thread_id])).rows[0]
+		assert.equal(thread.amp_thread_id, THREAD)
+		assert.ok(thread.verified_at, 'thread verified through threads.markdown')
+		const roles = (await pool.query('SELECT role FROM agent_messages WHERE task_id = $1 ORDER BY created_at', [id])).rows.map((r: any) => r.role)
+		assert.deepEqual(roles, ['user', 'assistant'])
+		assert.deepEqual(await eventTypes(pool, id), ['task.claimed', 'amp.started', 'amp.tool_use', 'amp.thread_verified', 'task.succeeded'])
+	})
+
+	test('a Redis push wakes the running loop', async () => {
+		const id = await insertTask(pool, projectId)
+		const amp = new FakeAmp(async function* () {
+			yield system()
+			yield success(depBlock({ outcome: 'no_changes', branch: null, commit_sha: null, tests: null, summary: 'Nothing to do.' }))
+		})
+		const redis = createClient({ url: REDIS_URL })
+		await redis.connect()
+		const waiter = createClient({ url: REDIS_URL })
+		await waiter.connect()
+		const cfg = config({ pollSeconds: 30 })
+		await redis.del(cfg.queueKey)
+		// Mark the task not yet available so the first pass finds nothing and the loop blocks on BRPOP.
+		await pool.query(`UPDATE tasks SET available_at = now() + interval '1 hour' WHERE id = $1`, [id])
+		const d = dispatcher(pool, amp, cfg, async (s) => void (await waiter.brPop(cfg.queueKey, s)))
+		const loop = d.run()
+		await new Promise((r) => setTimeout(r, 300))
+		await pool.query('UPDATE tasks SET available_at = now() WHERE id = $1', [id])
+		const t0 = Date.now()
+		await redis.lPush(cfg.queueKey, id)
+		while ((await task(pool, id)).status !== 'succeeded') {
+			assert.ok(Date.now() - t0 < 5000, 'task processed well before the 30 s poll interval')
+			await new Promise((r) => setTimeout(r, 50))
+		}
+		d.stop()
+		await redis.lPush(cfg.queueKey, 'stop')
+		await loop
+		await redis.quit()
+		await waiter.quit()
+	})
+
+	test('records failure details when Amp reports an error', async () => {
+		const id = await insertTask(pool, projectId, { create_pull_request: true })
+		const amp = new FakeAmp(async function* () {
+			yield system()
+			yield { type: 'result', subtype: 'error_during_execution', is_error: true, error: 'model overloaded', session_id: THREAD, duration_ms: 5, num_turns: 1 }
+		})
+		await dispatcher(pool, amp).runOnce()
+		const row = await task(pool, id)
+		assert.equal(row.status, 'failed')
+		assert.deepEqual(row.error, { code: 'amp_error', message: 'model overloaded' })
+		assert.equal(row.pr_status, 'skipped')
+		assert.equal(row.attempts, 1, 'a run that reached Amp is never retried')
+	})
+
+	for (const [name, text, code] of [
+		['missing result block', 'I did it.', 'invalid_result'],
+		['result for another branch', pushed('main'), 'invalid_result'],
+		['agent blocked by dirty workspace', depBlock({ outcome: 'blocked', summary: 'dirty: a.txt' }), 'agent_blocked'],
+	] as const) {
+		test(`fails the task on ${name}`, async () => {
+			const id = await insertTask(pool, projectId, { create_pull_request: true })
+			const amp = new FakeAmp(async function* () {
+				yield system()
+				yield success(text)
+			})
+			await dispatcher(pool, amp).runOnce()
+			const row = await task(pool, id)
+			assert.equal(row.status, 'failed')
+			assert.equal(row.error.code, code)
+			assert.equal(row.pr_status, 'skipped')
+			assert.equal(row.branch, null)
+		})
+	}
+
+	test('skips the pull request when tests failed or nothing changed', async () => {
+		const failing = await insertTask(pool, projectId, { create_pull_request: true })
+		await dispatcher(pool, new FakeAmp(async function* () {
+			yield system()
+			yield success(pushed(`dep/task-${failing}`, false))
+		})).runOnce()
+		const nothing = await insertTask(pool, projectId, { create_pull_request: true })
+		await dispatcher(pool, new FakeAmp(async function* () {
+			yield system('T-0198c0de-0000-7000-8000-000000000002')
+			yield success(depBlock({ outcome: 'no_changes', branch: null, commit_sha: null, tests: null, summary: 'Already done.' }), 'T-0198c0de-0000-7000-8000-000000000002')
+		})).runOnce()
+		const a = await task(pool, failing)
+		const b = await task(pool, nothing)
+		assert.deepEqual([a.status, a.pr_status, a.result.pr_note], ['succeeded', 'skipped', 'tests failed; no pull request for failing work'])
+		assert.deepEqual([b.status, b.pr_status, b.result.pr_note], ['succeeded', 'skipped', 'no changes were pushed'])
+	})
+
+	test('rejects tasks the execution policy does not allow, without calling Amp', async () => {
+		await pool.query(`UPDATE projects SET runner_id = 'someone-elses-runner'`)
+		const id = await insertTask(pool, projectId)
+		const amp = new FakeAmp(async function* () {})
+		await dispatcher(pool, amp).runOnce()
+		const row = await task(pool, id)
+		assert.equal(row.status, 'failed')
+		assert.equal(row.error.code, 'policy_violation')
+		assert.equal(amp.calls.length, 0)
+	})
+
+	test('does not trust a thread ID that threads.markdown does not confirm', async () => {
+		const id = await insertTask(pool, projectId)
+		const amp = new FakeAmp(async function* () {
+			yield system()
+			yield success(depBlock({ outcome: 'no_changes', summary: 'ok' }))
+		})
+		amp.markdownFor = () => '---\nthreadId: T-ffffffff-0000-7000-8000-000000000000\n---\n'
+		await dispatcher(pool, amp).runOnce()
+		const thread = (await pool.query('SELECT verified_at FROM agent_threads WHERE amp_thread_id = $1', [THREAD])).rows[0]
+		assert.equal(thread.verified_at, null)
+		assert.ok((await eventTypes(pool, id)).includes('amp.thread_unverified'))
+	})
+})
+
+describe('thread continuation', () => {
+	async function finishedThread(): Promise<{ root: string; threadRow: string }> {
+		const root = await insertTask(pool, projectId)
+		await dispatcher(pool, new FakeAmp(async function* () {
+			yield system()
+			yield success(pushed(`dep/task-${root}`))
+		})).runOnce()
+		return { root, threadRow: (await task(pool, root)).agent_thread_id }
+	}
+
+	test('continues the same Amp thread on the root task branch', async () => {
+		const { root, threadRow } = await finishedThread()
+		const follow = await insertTask(pool, projectId, { kind: 'continue', parent_task_id: root, agent_thread_id: threadRow, prompt: 'Rename foo to bar.' })
+		const amp = new FakeAmp(async function* () {
+			yield system()
+			yield success(pushed(`dep/task-${root}`))
+		})
+		await dispatcher(pool, amp).runOnce()
+
+		const opts = amp.calls[0]!.options!
+		assert.equal(opts.continue, THREAD)
+		assert.equal(opts.runnerId, RUNNER_ID)
+		assert.equal(opts.runnerDir, undefined, 'a continued thread keeps its directory')
+		assert.equal(opts.title, undefined)
+		assert.match(amp.calls[0]!.prompt as string, /Rename foo to bar\./)
+		assert.match(amp.calls[0]!.prompt as string, new RegExp(`git checkout dep/task-${root}`))
+		const row = await task(pool, follow)
+		assert.equal(row.status, 'succeeded')
+		assert.equal(row.branch, `dep/task-${root}`)
+		assert.equal((await pool.query('SELECT count(*)::int AS n FROM agent_threads')).rows[0].n, 1)
+	})
+
+	test('fails instead of recording a different thread', async () => {
+		const { root, threadRow } = await finishedThread()
+		const follow = await insertTask(pool, projectId, { kind: 'continue', parent_task_id: root, agent_thread_id: threadRow, prompt: 'Rename foo.' })
+		const other = 'T-0198c0de-0000-7000-8000-00000000beef'
+		await dispatcher(pool, new FakeAmp(async function* () {
+			yield system(other)
+			yield success('x', other)
+		})).runOnce()
+		const row = await task(pool, follow)
+		assert.equal(row.status, 'failed')
+		assert.equal(row.error.code, 'thread_mismatch')
+	})
+})
+
+describe('failure recovery and retries', () => {
+	test('retries a run that failed before reaching Amp, with backoff', async () => {
+		const id = await insertTask(pool, projectId, { max_attempts: 2 })
+		const amp = new FakeAmp(async function* () {
+			throw new Error('runner dep-cookieonce-cx23 is offline')
+		})
+		await dispatcher(pool, amp).runOnce()
+		let row = await task(pool, id)
+		assert.equal(row.status, 'queued')
+		assert.equal(row.stage, 'retry_scheduled')
+		assert.ok(new Date(row.available_at).getTime() > Date.now() + 20_000, 'backoff applied')
+		assert.equal(await dispatcher(pool, amp).runOnce(), false, 'not claimable during backoff')
+
+		await pool.query('UPDATE tasks SET available_at = now() WHERE id = $1', [id])
+		await dispatcher(pool, amp).runOnce()
+		row = await task(pool, id)
+		assert.equal(row.status, 'failed')
+		assert.equal(row.error.code, 'amp_start_failed')
+		assert.equal(row.attempts, 2)
+	})
+
+	test('does not retry when Amp crashes after the thread started', async () => {
+		const id = await insertTask(pool, projectId)
+		const amp = new FakeAmp(async function* () {
+			yield system()
+			throw new Error('Amp CLI process exited with code 1')
+		})
+		await dispatcher(pool, amp).runOnce()
+		const row = await task(pool, id)
+		assert.equal(row.status, 'failed')
+		assert.equal(row.error.code, 'amp_error')
+		assert.equal(row.attempts, 1)
+		assert.ok(row.agent_thread_id, 'thread reference kept for review and continuation')
+	})
+
+	test('recovers tasks left by a dead dispatcher', async () => {
+		const neverStarted = await insertTask(pool, projectId)
+		const started = await insertTask(pool, projectId, { idempotency_key: 'started' })
+		const cancelling = await insertTask(pool, projectId, { idempotency_key: 'cancelling' })
+		// Simulate a crash: the rows stay "running" with an old heartbeat. Bypass the single-active
+		// index by recovering them one at a time.
+		for (const [id, extra] of [[neverStarted, ''], [started, ', amp_started_at = now()'], [cancelling, '']] as const) {
+			const status = id === cancelling ? 'cancelling' : 'running'
+			await pool.query(`UPDATE tasks SET status = $2, attempts = 1, claimed_by = 'dead', heartbeat_at = now() - interval '5 minutes'${extra} WHERE id = $1`, [id, status])
+			assert.equal(await dispatcher(pool, new FakeAmp(async function* () {})).recoverStale(), 1)
+		}
+		assert.deepEqual(
+			[(await task(pool, neverStarted)).status, (await task(pool, started)).status, (await task(pool, cancelling)).status],
+			['queued', 'failed', 'cancelled'],
+		)
+		assert.equal((await task(pool, started)).error.code, 'dispatcher_interrupted')
+	})
+
+	test('leaves tasks with a fresh heartbeat alone', async () => {
+		const id = await insertTask(pool, projectId)
+		await pool.query(`UPDATE tasks SET status = 'running', claimed_by = 'alive', heartbeat_at = now() WHERE id = $1`, [id])
+		assert.equal(await dispatcher(pool, new FakeAmp(async function* () {})).recoverStale(), 0)
+		assert.equal((await task(pool, id)).status, 'running')
+	})
+
+	test('times out a run that does not finish', async () => {
+		const id = await insertTask(pool, projectId)
+		const amp = new FakeAmp(async function* (call) {
+			yield system()
+			await untilAborted(call.signal!)
+		})
+		await dispatcher(pool, amp, config({}, { taskTimeoutMinutes: 0.003 })).runOnce()
+		const row = await task(pool, id)
+		assert.equal(row.status, 'failed')
+		assert.equal(row.error.code, 'timeout')
+	})
+})
+
+describe('duplicate execution prevention', () => {
+	test('concurrent dispatchers claim a task exactly once and run one task at a time', async () => {
+		const a = await insertTask(pool, projectId)
+		const b = await insertTask(pool, projectId, { idempotency_key: 'second' })
+		const amp = new FakeAmp(async function* () {})
+		const workers = Array.from({ length: 6 }, () => dispatcher(pool, amp))
+		const claims = (await Promise.all(workers.map((w) => w.claim()))).filter(Boolean)
+		assert.equal(claims.length, 1, 'only one active task across all dispatchers')
+		assert.equal(claims[0].id, a, 'oldest task first')
+		assert.equal((await task(pool, b)).status, 'queued')
+		const claimed = (await pool.query(`SELECT count(*)::int AS n FROM task_events WHERE type = 'task.claimed'`)).rows[0].n
+		assert.equal(claimed, 1)
+	})
+
+	test('the database rejects a second active task even if a claim query is bypassed', async () => {
+		const a = await insertTask(pool, projectId)
+		const b = await insertTask(pool, projectId, { idempotency_key: 'second' })
+		await pool.query(`UPDATE tasks SET status = 'running' WHERE id = $1`, [a])
+		await assert.rejects(pool.query(`UPDATE tasks SET status = 'running' WHERE id = $1`, [b]), /tasks_single_active_idx/)
+	})
+})
+
+describe('cancellation', () => {
+	test('cancelling a running task aborts the Amp run', async () => {
+		const id = await insertTask(pool, projectId, { create_pull_request: true })
+		let aborted = false
+		const amp = new FakeAmp(async function* (call) {
+			yield system()
+			await pool.query(`UPDATE tasks SET status = 'cancelling' WHERE id = $1`, [id])
+			await untilAborted(call.signal!, () => {
+				aborted = true
+			})
+		})
+		await dispatcher(pool, amp).runOnce()
+		const row = await task(pool, id)
+		assert.equal(aborted, true)
+		assert.equal(row.status, 'cancelled')
+		assert.equal(row.pr_status, 'skipped')
+		assert.ok((await eventTypes(pool, id)).includes('task.cancelled'))
+	})
+
+	test('stop() during a run fails the task with the thread reference instead of retrying it', async () => {
+		const id = await insertTask(pool, projectId)
+		let d: any
+		const amp = new FakeAmp(async function* (call) {
+			yield system()
+			d.stop()
+			await untilAborted(call.signal!)
+		})
+		d = dispatcher(pool, amp)
+		await d.runOnce()
+		const row = await task(pool, id)
+		assert.equal(row.status, 'failed')
+		assert.equal(row.error.code, 'dispatcher_shutdown')
+		assert.ok(row.agent_thread_id)
+	})
+})

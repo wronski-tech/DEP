@@ -1,0 +1,109 @@
+# DEP control plane (hetzner-cx33-helsinki). Deployed by Coolify as a Docker Compose resource.
+# Nothing here publishes host ports: Coolify's proxy reaches `api` over its own network, and
+# PostgreSQL/Redis are only reachable on the private `dep-internal` network.
+name: dep
+
+x-restart: &restart
+  restart: unless-stopped
+
+services:
+  postgres:
+    <<: *restart
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: dep
+      POSTGRES_USER: dep
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - dep-postgres:/var/lib/postgresql/data
+    networks: [dep-internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dep -d dep"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 512M }
+
+  redis:
+    <<: *restart
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "64mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - dep-redis:/data
+    networks: [dep-internal]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 128M }
+
+  api:
+    <<: *restart
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/api.Dockerfile
+    environment:
+      DATABASE_URL: postgresql://dep:${POSTGRES_PASSWORD}@postgres:5432/dep
+      REDIS_URL: redis://redis:6379/0
+      DEP_API_TOKEN: ${DEP_API_TOKEN:?set DEP_API_TOKEN}
+      DEP_ALLOWED_HOSTS: ${DEP_ALLOWED_HOSTS:-["dep.lab.wronski.tech","api:*","localhost:*"]}
+      DEP_DEFAULT_MODE: ${DEP_DEFAULT_MODE:-medium}
+      DEP_COOKIEONCE_REPOSITORY: ${DEP_COOKIEONCE_REPOSITORY:-OWNER/COOKIEONCE}
+      DEP_COOKIEONCE_DEFAULT_BRANCH: ${DEP_COOKIEONCE_DEFAULT_BRANCH:-main}
+      DEP_COOKIEONCE_TEST_COMMAND: ${DEP_COOKIEONCE_TEST_COMMAND:-}
+      DEP_GITHUB_APP_ID: ${DEP_GITHUB_APP_ID:-}
+      DEP_GITHUB_APP_INSTALLATION_ID: ${DEP_GITHUB_APP_INSTALLATION_ID:-}
+      DEP_GITHUB_APP_PRIVATE_KEY: ${DEP_GITHUB_APP_PRIVATE_KEY:-}
+    expose: ["8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [dep-internal]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/readyz').status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 384M }
+
+  dispatcher:
+    <<: *restart
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/dispatcher.Dockerfile
+    environment:
+      DATABASE_URL: postgresql://dep:${POSTGRES_PASSWORD}@postgres:5432/dep
+      REDIS_URL: redis://redis:6379/0
+      # The only service that receives the Amp access token.
+      AMP_API_KEY: ${AMP_API_KEY:?set AMP_API_KEY}
+      DEP_AMP_DEFAULT_MODE: ${DEP_DEFAULT_MODE:-medium}
+      DEP_AMP_VISIBILITY: ${DEP_AMP_VISIBILITY:-private}
+    depends_on:
+      api: { condition: service_healthy }
+    networks: [dep-internal]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('fs').statSync('/tmp/dep-dispatcher-alive').mtimeMs > Date.now() - 60000 || process.exit(1)"]
+      interval: 20s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 768M }
+
+networks:
+  dep-internal:
+    driver: bridge
+
+volumes:
+  dep-postgres:
+  dep-redis:

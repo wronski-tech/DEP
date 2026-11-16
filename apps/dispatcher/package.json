@@ -1,0 +1,28 @@
+{
+  "name": "dep-dispatcher",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DEP Amp Dispatcher: runs queued tasks on the Amp remote runner through the official Amp SDK",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js",
+    "test": "node --test ../../tests/dispatcher/"
+  },
+  "dependencies": {
+    "@ampcode/cli": "0.0.1794859247-g306079",
+    "@ampcode/sdk": "0.1.0-20261112185908-g97703e7",
+    "pg": "8.23.1",
+    "redis": "6.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "@types/pg": "8.23.1",
+    "typescript": "5.9.3"
+  },
+  "overrides": {
+    "@ampcode/cli": "$@ampcode/cli"
+  }
+}

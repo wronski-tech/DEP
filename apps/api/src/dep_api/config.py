@@ -1,0 +1,81 @@
+"""Configuration, validated once at startup. Secrets are SecretStr so they never print."""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="DEP_", extra="ignore")
+
+    database_url: SecretStr = Field(validation_alias="DATABASE_URL")
+    redis_url: SecretStr = Field(validation_alias="REDIS_URL")
+
+    # Development bearer token for /mcp. Replace with an OAuth 2.1 verifier before public exposure.
+    api_token: SecretStr = Field(min_length=32)
+
+    # Host headers accepted on /mcp (DNS rebinding protection), e.g. "dep.lab.wronski.tech".
+    allowed_hosts: list[str] = ["localhost:*", "127.0.0.1:*", "api:*"]
+
+    default_mode: str = "medium"
+    queue_key: str = "dep:tasks:queue"
+
+    migrations_dir: Path = REPO_ROOT / "database" / "migrations"
+    seeds_dir: Path = REPO_ROOT / "database" / "seeds"
+
+    # CookieOnce seed values. The repository stays a placeholder until configured.
+    cookieonce_repository: str = "OWNER/COOKIEONCE"
+    cookieonce_default_branch: str = "main"
+    cookieonce_runner_id: str = "dep-cookieonce-cx23"
+    cookieonce_runner_dir: str = "/srv/amp-workspaces/cookieonce"
+    cookieonce_test_command: str | None = None
+
+    # GitHub App used by the API to verify pushed branches and open pull requests.
+    github_app_id: str | None = None
+    github_app_installation_id: str | None = None
+    github_app_private_key: SecretStr | None = None
+    github_api_url: str = "https://api.github.com"
+    pr_poll_seconds: float = 10.0
+
+    @field_validator(
+        "github_app_id", "github_app_installation_id", "github_app_private_key", "cookieonce_test_command", mode="before"
+    )
+    @classmethod
+    def _empty_is_unset(cls, value: object, info: ValidationInfo) -> object:
+        # docker-compose passes unset optional variables as empty strings.
+        if value == "":
+            return None
+        # Allow the PEM key to be stored on one line with literal \n escapes.
+        if info.field_name == "github_app_private_key" and isinstance(value, str):
+            return value.replace("\\n", "\n")
+        return value
+
+    @field_validator("cookieonce_repository")
+    @classmethod
+    def _repository_format(cls, value: str) -> str:
+        owner, sep, name = value.partition("/")
+        if not sep or not owner or not name or "/" in name:
+            raise ValueError("must look like OWNER/REPO")
+        return value
+
+    @model_validator(mode="after")
+    def _github_all_or_nothing(self) -> "Settings":
+        values = [self.github_app_id, self.github_app_installation_id, self.github_app_private_key]
+        if any(values) and not all(values):
+            raise ValueError(
+                "DEP_GITHUB_APP_ID, DEP_GITHUB_APP_INSTALLATION_ID and DEP_GITHUB_APP_PRIVATE_KEY must be set together"
+            )
+        return self
+
+    @property
+    def github_enabled(self) -> bool:
+        return self.github_app_id is not None
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()  # type: ignore[call-arg]

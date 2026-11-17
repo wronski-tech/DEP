@@ -19,6 +19,14 @@ def test_rejects_partial_github_config_short_token_and_bad_repository() -> None:
         Settings(**{**BASE, "api_token": "short"})  # type: ignore[arg-type]
     with pytest.raises(ValidationError, match="OWNER/REPO"):
         Settings(**BASE, photonics_repository="photonics")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="OWNER/REPO"):
+        Settings(**BASE, photonics_fork_repository="dep-bot/photonics/extra")  # type: ignore[arg-type]
+
+
+def test_fork_settings_are_optional() -> None:
+    settings = Settings(**BASE, photonics_fork_repository="", github_app_fork_installation_id="")  # type: ignore[arg-type]
+    assert settings.photonics_fork_repository is None and settings.github_app_fork_installation_id is None
+    assert Settings(**BASE, photonics_fork_repository="dep-bot/photonics").photonics_fork_repository == "dep-bot/photonics"  # type: ignore[arg-type]
 
 
 def test_secrets_do_not_appear_in_repr() -> None:

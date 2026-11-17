@@ -39,7 +39,7 @@ security: [docs/security.md](docs/security.md) · test evidence and limitations:
 | `list_projects` | Enabled projects |
 | `start_amp_task(project, title, prompt, mode?, create_pull_request?, idempotency_key?)` | Queue a task; returns `task_id` and status at once |
 | `get_task_status(task_id)` | Status, stage, progress, Amp thread reference |
-| `get_task_result(task_id)` | Report, tests, branch, commit SHA, PR URL, errors |
+| `get_task_result(task_id)` | Report, tests (as reported by Amp), branch, commit SHA, PR URL and number, errors |
 | `continue_amp_thread(thread_id, message, mode?, create_pull_request?, idempotency_key?)` | Follow-up on the same Amp thread and branch |
 | `list_task_events(task_id, after_seq?, limit?)` | Execution history |
 | `cancel_amp_task(task_id)` | Cancel a queued or running task |

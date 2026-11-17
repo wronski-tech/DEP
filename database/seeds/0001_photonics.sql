@@ -1,11 +1,12 @@
 -- Photonics Intelligence, the DEP pilot project (docs/pilot-photonics.md).
--- Repository, branch, runner ID and workspace are bound by `python -m dep_api.migrate --seed` from
--- DEP_PHOTONICS_* environment variables. Checks, protected paths and rules are project policy and
+-- Repository, branch, fork, runner ID and workspace are bound by `python -m dep_api.migrate --seed` from
+-- DEP_PHOTONICS_* environment variables. The fork stays NULL until DEP_PHOTONICS_FORK_REPOSITORY is set;
+-- fork_required keeps the API from opening PRs until then. Checks, protected paths and rules are project policy and
 -- live here so they are reviewed with the code.
 -- Note for editors: this file is a SQLAlchemy text() statement, so a colon directly followed by a
 -- letter would be read as a bind parameter. Keep such sequences out of the literals below.
 INSERT INTO projects (slug, name, repo_owner, repo_name, default_branch, runner_id, runner_dir, test_command,
-                      allowed_modes, test_commands, protected_paths, agent_rules)
+                      allowed_modes, test_commands, protected_paths, agent_rules, fork_owner, fork_repo_name, fork_required)
 VALUES (
     'photonics', 'Photonics Intelligence', :repo_owner, :repo_name, :default_branch, :runner_id, :runner_dir, NULL,
     ARRAY['low', 'medium', 'high'],
@@ -40,7 +41,8 @@ VALUES (
         'Never connect to a production database. DATABASE_URL and TEST_DATABASE_URL must point to the isolated local test database; do not run alembic or the CLI against any other database.',
         'Do not run commands that ingest or import external data (python -m app.cli ingest-*, import-*, research-run-once, startup) and do not call external data APIs.',
         'Do not add or read API keys or tokens (OPENAI_API_KEY, EODHD_API_TOKEN, EPO_OPS_KEY, EPO_OPS_SECRET, OPENALEX_API_KEY) and do not change authentication or authorization code.'
-    ]
+    ],
+    :fork_owner, :fork_repo_name, true
 )
 ON CONFLICT (slug) DO UPDATE SET
     repo_owner      = EXCLUDED.repo_owner,
@@ -53,5 +55,8 @@ ON CONFLICT (slug) DO UPDATE SET
     test_commands   = EXCLUDED.test_commands,
     protected_paths = EXCLUDED.protected_paths,
     agent_rules     = EXCLUDED.agent_rules,
+    fork_owner      = EXCLUDED.fork_owner,
+    fork_repo_name  = EXCLUDED.fork_repo_name,
+    fork_required   = EXCLUDED.fork_required,
     enabled         = true,
     updated_at      = now();

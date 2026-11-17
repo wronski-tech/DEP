@@ -33,7 +33,7 @@ class TaskService:
             rows = await conn.execute(
                 text(
                     "SELECT slug, name, repo_owner, repo_name, default_branch, allowed_modes, test_commands, "
-                    "  protected_paths FROM projects WHERE enabled ORDER BY slug"
+                    "  protected_paths, fork_owner, fork_repo_name FROM projects WHERE enabled ORDER BY slug"
                 )
             )
             return [
@@ -45,6 +45,7 @@ class TaskService:
                     "allowed_modes": list(r.allowed_modes),
                     "test_commands": list(r.test_commands),
                     "protected_paths": list(r.protected_paths),
+                    "fork_repository": f"{r.fork_owner}/{r.fork_repo_name}" if r.fork_owner else None,
                 }
                 for r in rows
             ]
@@ -209,6 +210,7 @@ class TaskService:
             "branch": row.branch,
             "commit_sha": row.commit_sha,
             "pull_request_url": row.pr_url,
+            "pull_request_number": row.pr_number,
             "pr_status": row.pr_status,
             "pr_note": result.get("pr_note"),
             "amp_thread_id": row.amp_thread_id,

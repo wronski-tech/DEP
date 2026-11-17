@@ -34,9 +34,12 @@ Your account (or org) → Settings → Developer settings → GitHub Apps → Ne
 - Name: `dep-photonics`. Homepage: any URL. Webhook: inactive.
 - Repository permissions: **Metadata: read**, **Contents: read**, **Pull requests: read and write**.
   Nothing else; no organization or account permissions.
-- Where can it be installed: only this account.
+- Where can it be installed: any account (it must be installed on the upstream's account and on the
+  fork's account, which is always a different one, and "Only on this account" allows just the App
+  owner's account). Other installations grant DEP nothing: it only uses the two configured installation IDs.
 - After creating: note the App ID, generate a private key (PEM), then Install App → **Only select
-  repositories → photonics** (add the fork once fork PRs exist, docs/pilot-photonics.md). The installation ID is the number at the end of the installation URL.
+  repositories → photonics**, and on the fork's account with **Only select repositories → the fork**.
+  Note both installation IDs (`DEP_GITHUB_APP_INSTALLATION_ID`, `DEP_GITHUB_APP_FORK_INSTALLATION_ID`). The installation ID is the number at the end of the installation URL.
 
 ### 1.3 Deploy keys (used by the runner only)
 
@@ -100,8 +103,9 @@ dispatcher's pinned CLI only needs the runner protocol; keep the runner at or ab
 2. Compose file path: `infrastructure/docker/docker-compose.yml`. Base directory: repository root.
 3. Environment variables (from `.env.example`): `POSTGRES_PASSWORD`, `DEP_API_TOKEN`, `AMP_API_KEY`,
    `DEP_ALLOWED_HOSTS=["dep.lab.wronski.tech","api:*","localhost:*"]`,
-   `DEP_PHOTONICS_REPOSITORY=wronski-tech/photonics`, `DEP_PHOTONICS_DEFAULT_BRANCH=main`, and the three
-   `DEP_GITHUB_APP_*` values. Mark secrets as secret/locked in Coolify so they are hidden in the UI and logs.
+   `DEP_PHOTONICS_REPOSITORY=wronski-tech/photonics`, `DEP_PHOTONICS_DEFAULT_BRANCH=main`,
+   `DEP_PHOTONICS_FORK_REPOSITORY=FORK_OWNER/photonics`, and the four `DEP_GITHUB_APP_*` values
+   (including `DEP_GITHUB_APP_FORK_INSTALLATION_ID`). Mark secrets as secret/locked in Coolify so they are hidden in the UI and logs.
 4. Domains: set only the `api` service's domain to `https://dep.lab.wronski.tech:8000` (Coolify syntax:
    the port is the container port). Leave postgres, redis, and dispatcher without domains. Do not add
    port mappings: the compose file publishes no host ports.
@@ -111,7 +115,7 @@ dispatcher's pinned CLI only needs the runner protocol; keep the runner at or ab
    ```sh
    curl -sS https://dep.lab.wronski.tech/readyz      # {"status":"ready","checks":{"postgres":"ok","redis":"ok"}}
    ```
-   In Coolify logs: api shows `applied migration 0001_initial.sql` and `0002_project_policy.sql`, dispatcher shows `dispatcher started`.
+   In Coolify logs: api shows `applied migration` for `0001_initial.sql` through `0003_fork_pull_requests.sql`, dispatcher shows `dispatcher started`.
 
 The deployment uses its own Compose project name (`dep`), network, and volumes, and touches no existing
 Coolify or n8n resource.

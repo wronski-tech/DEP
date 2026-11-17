@@ -33,16 +33,22 @@ class Settings(BaseSettings):
     photonics_default_branch: str = "main"
     photonics_runner_id: str = "dep-photonics-cx23"
     photonics_runner_dir: str = "/srv/amp-workspaces/photonics"
+    # The dedicated fork task branches are pushed to (OWNER/REPO). Unset until an admin creates it; PRs
+    # for photonics are refused until then.
+    photonics_fork_repository: str | None = None
 
     # GitHub App used by the API to verify pushed branches and open pull requests.
     github_app_id: str | None = None
     github_app_installation_id: str | None = None
     github_app_private_key: SecretStr | None = None
+    # Installation on the fork's account, used to read the fork. Defaults to github_app_installation_id.
+    github_app_fork_installation_id: str | None = None
     github_api_url: str = "https://api.github.com"
     pr_poll_seconds: float = 10.0
 
     @field_validator(
-        "github_app_id", "github_app_installation_id", "github_app_private_key", mode="before"
+        "github_app_id", "github_app_installation_id", "github_app_private_key", "github_app_fork_installation_id",
+        "photonics_fork_repository", mode="before"
     )
     @classmethod
     def _empty_is_unset(cls, value: object, info: ValidationInfo) -> object:
@@ -54,9 +60,11 @@ class Settings(BaseSettings):
             return value.replace("\\n", "\n")
         return value
 
-    @field_validator("photonics_repository")
+    @field_validator("photonics_repository", "photonics_fork_repository")
     @classmethod
-    def _repository_format(cls, value: str) -> str:
+    def _repository_format(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         owner, sep, name = value.partition("/")
         if not sep or not owner or not name or "/" in name:
             raise ValueError("must look like OWNER/REPO")

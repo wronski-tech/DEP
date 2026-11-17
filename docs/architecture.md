@@ -57,9 +57,14 @@ start_amp_task ─▶ queued ──claim (UPDATE … FOR UPDATE SKIP LOCKED)─�
    `changes_pushed` only for the task's own branch `dep/task-<root task id>` with a full commit SHA.
    `failed` and `blocked` fail the task. If a PR was requested and Amp pushed changes with tests that did
    not fail, the task gets `pr_status = pending`; otherwise `skipped`.
-7. **Pull request.** The API's PR worker claims `pending` tasks, checks on GitHub that the branch exists,
-   that its head is the reported commit, and that it differs from the default branch, then opens the PR
-   (or reuses an open one). It never merges.
+7. **Pull request.** The API's PR worker claims `pending` tasks. With a fork configured on the project it
+   checks that the upstream and the fork are what the project names (the fork's parent is the upstream,
+   the upstream's default branch is the configured one), reads the task branch on the fork and compares
+   its head with the reported commit, takes the complete diff `base...FORK_OWNER:branch` (fail closed at
+   GitHub's 300-file cap or on incomplete responses), refuses protected paths, then reuses a matching open
+   PR or opens one with `head=FORK_OWNER:branch` (docs/pilot-photonics.md). Projects without a fork use the
+   same checks on the upstream branch. It never merges. Test results in the PR are the agent's report;
+   DEP does not run the tests itself.
 8. **Continue.** `continue_amp_thread` queues a `continue` task for a verified thread. The dispatcher
    calls `execute({ continue: threadId, executor: "runner", runnerId, … })` (the SDK keeps the thread's
    directory), checks that the stream reports the same thread, and Amp keeps working on the same branch,

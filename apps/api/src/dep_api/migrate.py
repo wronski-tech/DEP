@@ -43,13 +43,17 @@ async def migrate(engine: AsyncEngine, settings: Settings) -> list[str]:
 
 async def seed(engine: AsyncEngine, settings: Settings) -> None:
     owner, _, name = settings.photonics_repository.partition("/")
-    params = {
+    params: dict[str, str | None] = {
         "repo_owner": owner,
         "repo_name": name,
         "default_branch": settings.photonics_default_branch,
         "runner_id": settings.photonics_runner_id,
         "runner_dir": settings.photonics_runner_dir,
+        "fork_owner": None,
+        "fork_repo_name": None,
     }
+    if settings.photonics_fork_repository:
+        params["fork_owner"], _, params["fork_repo_name"] = settings.photonics_fork_repository.partition("/")
     async with engine.begin() as conn:
         for path in sorted(settings.seeds_dir.glob("*.sql")):
             await conn.execute(text(path.read_text()), params)

@@ -17,10 +17,12 @@ acceptance task. None of the infrastructure steps below have been executed.
 | Checks | optional single `test_command` | 11 ordered `test_commands` (below); `test_command` NULL |
 | Protected paths | none | 7 paths (below) |
 | Agent rules | none | 6 rules in every task prompt |
-| Push target | the repository itself (write deploy key) | a dedicated fork; upstream key is read-only |
+| Push target | the repository itself (write deploy key) | a dedicated fork (`DEP_PHOTONICS_FORK_REPOSITORY`, not set yet); upstream key is read-only |
+| Pull requests | `head=branch` in the same repository | `head=FORK_OWNER:branch` into the upstream; refused while no fork is configured (`fork_required`) |
 
 Sources: `database/seeds/0001_photonics.sql` (project policy), `database/migrations/0002_project_policy.sql`
-(new columns; disables an existing `cookieonce` row on upgrade), `config/execution-policy.json` (runner
+(new columns; disables an existing `cookieonce` row on upgrade), `database/migrations/0003_fork_pull_requests.sql`
+(fork columns, `tasks.pr_number`), `config/execution-policy.json` (runner
 allowlist), `apps/api/src/dep_api/config.py` (settings), `infrastructure/runner/` (runner install).
 
 ### Checks
@@ -66,26 +68,40 @@ A pattern ending in `/` matches everything below that directory; other patterns 
 
 Enforced by code or infrastructure (cannot be bypassed by the agent):
 
-- **Protected paths block the PR.** Before opening a pull request, the API compares the task branch with
-  the default branch through GitHub and refuses if any changed file, or the old name of a renamed file,
-  matches a protected path. It also refuses when GitHub reports 300 or more files, because the compare
-  response is capped there and the rest could not be checked. The task keeps its result and branch; its
-  `pr_status` becomes `failed` with a `pr_note` naming the paths. There is no per-task override yet; a
-  change to these files needs a human-made PR.
+- **The API verifies everything on GitHub before it opens a PR** (`apps/api/src/dep_api/pull_requests.py`).
+  Repository identity comes only from the project row, never from an MCP caller. Checks, in order:
+  project enabled; fork configured when `fork_required`; branch is the task's own `dep/task-<root id>`;
+  the upstream resolves to exactly `wronski-tech/photonics` and its default branch is the configured
+  `main`; the fork is a fork whose parent is exactly that upstream; the branch exists on the fork and its
+  head is the reported commit; the cross-fork compare `main...FORK_OWNER:branch` is complete and non-empty.
+- **Protected paths block the PR.** Every changed file, and the old name of every renamed file, is matched
+  against the protected paths (added, modified, deleted, renamed onto or away from a protected path). A
+  compare response listing 300 or more files (GitHub's cap, the list may be truncated), or missing fields
+  (for example a rename without its old name), is treated as unverifiable and refused. The task keeps its
+  result and branch; `pr_status` becomes `failed` with a `pr_note`. There is no per-task override.
+- **No duplicate PRs.** Before creating a PR the API lists the upstream's PRs for `FORK_OWNER:branch` in any
+  state. An open PR is reused only when its head repository, head branch, base repository and base branch
+  all match; its paginated file list is checked again (and must add up to its `changed_files`). PRs from
+  other forks, to other bases, or from deleted forks are ignored. If only a matching closed PR exists, DEP
+  refuses rather than opening a second one. The PR URL and number are stored on the task.
 - **Runner and workspace allowlist.** The dispatcher starts threads only on `dep-photonics-cx23` with
   `/srv/amp-workspaces/photonics` (`config/execution-policy.json`); the old CookieOnce runner is rejected.
 - **Only the photonics project is active.** Tasks for unknown or disabled projects are rejected.
 - **Upstream is read-only for the runner** (after setup): its deploy key on `wronski-tech/photonics` has no
-  write access, so nothing on cx23 can push to the upstream, including `main`.
-- **Existing DEP controls:** PRs only after tests pass, branch exists with the reported SHA and differs from
-  the default branch; DEP never merges or deploys; result accepted only for the task's own branch.
+  write access, so nothing on cx23 can push to the upstream, including `main`. The GitHub App key exists
+  only on the API.
+- **Existing DEP controls:** DEP never merges or deploys; a result is accepted only for the task's own
+  branch and a full SHA.
 
 Advisory (the agent is instructed, but nothing technically stops it on the runner):
 
+- **Test results.** DEP still trusts the test outcome Amp reports; PR bodies say so. Independent
+  verification is not implemented (see below).
+- **Pushing to the fork.** The agent holds the fork write key, so it decides what and when to push. The
+  protected-path check therefore happens only before the PR, not before the push.
 - The six agent rules: allowed task types, AGENTS.md data rules, no deploy or production compose, no
   production database, no ingestion CLI or external data APIs, no API keys and no auth changes.
 - Stopping with `blocked` before touching a protected path (the PR check above still enforces the result).
-- Running all 11 checks; DEP trusts the reported test outcome.
 - The runner `pre-push` hook (only `dep/task-*`, fast-forward); `--no-verify` bypasses it.
 - The isolated test database: the runner only has the test DB URLs; no production URL exists on cx23, but
   the agent can reach the network.
@@ -96,23 +112,59 @@ the runner; human pushes to `main` stay unprotected.
 
 ## Fork workflow
 
+```
+wronski-tech/photonics (upstream) --read-only deploy key--> runner clone on cx23 (amp-runner)
+runner clone --fork write deploy key, git push origin dep/task-*--> FORK_OWNER/photonics
+API (GitHub App, installations on upstream and fork) --verifies, then POST /pulls head=FORK_OWNER:dep/task-*--> upstream main
+```
+
 The runner clones and fetches the upstream with a read-only key and pushes task branches to a dedicated
 fork with a separate write key (GitHub requires one key per repository; SSH aliases
 `github-photonics-upstream` and `github-photonics-fork` select them). Without a fork, `origin`'s push URL is
 `DISABLED-no-fork-configured` and every push fails.
 
-**Not implemented yet: PRs from the fork.** The API PR worker still looks for the task branch in the
-upstream. Until it is extended, Photonics tasks with `create_pull_request=true` end with `pr_status=failed`
-(branch not found), which is safe. Smallest change, for a later phase:
+The API acts through two installations of the same GitHub App: `DEP_GITHUB_APP_INSTALLATION_ID` on the
+upstream's account (repository metadata, compare, PR list and creation) and
+`DEP_GITHUB_APP_FORK_INSTALLATION_ID` on the fork's account (fork metadata and branch head). A fork always
+belongs to another account than its parent, so the second installation is needed in practice; it defaults
+to the first. Set `DEP_PHOTONICS_FORK_REPOSITORY=FORK_OWNER/photonics` and rerun the seed to enable PRs.
 
-1. Add a nullable `projects.push_repo_owner` (fork owner) column, seeded from a `DEP_PHOTONICS_FORK_OWNER`
-   setting, and install the GitHub App on the fork too.
-2. In the PR worker, read the branch from the fork, compare `main...FORK_OWNER:dep/task-…` on the
-   upstream (the protected-path check reuses this response), and create the PR with
-   `head=FORK_OWNER:dep/task-…`.
-3. Tests for the cross-fork compare and the head format.
+Retries: GitHub 5xx, timeouts and rate limits (429, or 403 with `x-ratelimit-remaining: 0` or
+`retry-after`) leave the PR `pending` and are retried up to 5 times on later polls; 401 (authorization),
+other 4xx, and every failed check end in `pr_status=failed` with the reason in `pr_note`. Events:
+`pr.created`, `pr.reused`, `pr.retry`, `pr.failed`, each with the branch and commit SHA.
 
-Until then, use tasks with `create_pull_request=false` and open PRs by hand from the fork after review.
+Tested only against a mocked GitHub API (`tests/api/test_pull_requests.py`). Not yet confirmed against
+real GitHub: cross-fork compare and PR creation for a private fork through installation tokens, the
+`parent` field for a private fork, and pagination links of the PR files API.
+
+## Not implemented: independent test verification and pre-push enforcement (decision needed)
+
+The current architecture cannot provide either safely:
+
+- The dispatcher runs on cx33 and reaches cx23 only through the Amp SDK. Every command on the runner is
+  run by the agent's own turn (`amp-runner`), so a test result recorded there is still produced by the
+  agent. The SDK stream does carry Bash tool calls and their exit status, but the agent can change
+  git-ignored state first (`.venv`, `node_modules`) and chooses when to run what.
+- The agent holds the fork write key, so a check "before push" can only be a hook or instruction that the
+  agent can bypass (`git push --no-verify`).
+
+Proposed design (needs approval; adds one service and two OS users on cx23, no new infrastructure):
+
+1. `amp-runner` (the agent) loses the fork key and only commits locally; its result names the commit.
+2. A `dep-verifier` systemd service on cx23 holds the fork write key and a dedicated DEP verifier token.
+   It polls the DEP API for tasks awaiting verification, fetches the exact commit from the agent's
+   workspace into its own clone, checks `git diff --name-status -z -M` against upstream `main` for
+   protected paths (fail closed on unparsable output), and runs the 11 configured commands one by one
+   as a third user `dep-test` (no keys, no tokens, only the test DB URLs; started through a fixed
+   systemd-run/sudo rule), with per-command timeout, exit code, capped output, and the SHA plus a clean
+   `git status` checked before and after.
+3. Only if everything passes does it push that exact SHA to the fork and report the run; the API stores it
+   (new `task_verifications` and step rows), and the PR worker opens a PR only for a passed verification
+   of the same `commit_sha`. A changed SHA invalidates the run.
+
+Until then, keep `create_pull_request=false` for anything but documentation changes and review every
+branch and its CI result by hand.
 
 ## Infrastructure prerequisites (manual, admin)
 
@@ -122,7 +174,8 @@ GitHub (no resource has been created):
       organization; a private fork of a private repository stays private).
 - [ ] Add the runner's `photonics_upstream_ro` public key to the upstream as a deploy key **without** write.
 - [ ] Add the runner's `photonics_fork_rw` public key to the fork as a deploy key **with** write.
-- [ ] Create the GitHub App (runbook 1.2) and install it on the upstream (and the fork, once fork PRs exist).
+- [ ] Create the GitHub App (runbook 1.2), install it on the upstream's account (only `photonics`) and on
+      the fork's account (only the fork); note both installation IDs.
 - [ ] Optional: GitHub Pro (or an organization plan) to add a ruleset on `main` (runbook 1.1).
 
 cx23 runner:
@@ -139,8 +192,9 @@ cx23 runner:
 - [ ] Run all 11 checks once as `amp-runner` in `/srv/amp-workspaces/photonics`.
 
 Control plane: set `DEP_PHOTONICS_REPOSITORY` and `DEP_PHOTONICS_DEFAULT_BRANCH` (defaults are already
-correct), run migrations and the seed (`python -m dep_api.migrate --seed`), and check that `list_projects`
-returns only `photonics`.
+correct), `DEP_PHOTONICS_FORK_REPOSITORY`, the `DEP_GITHUB_APP_*` values including
+`DEP_GITHUB_APP_FORK_INSTALLATION_ID`, run migrations and the seed (`python -m dep_api.migrate --seed`), and
+check that `list_projects` returns only `photonics` with its `fork_repository`.
 
 ## First acceptance task (read-only)
 
@@ -159,11 +213,13 @@ After the runner is registered and the checks pass on cx23:
 
 Expected: status `completed`, outcome `no_changes`, no branch pushed, no PR, a summary in the report, and
 `git status` clean in the runner workspace afterwards. A second task can then exercise the checks with a
-documentation-only change and `create_pull_request=false`, verifying the branch appears on the fork only.
+documentation-only change and `create_pull_request=true`, verifying the branch appears on the fork only
+and the PR targets `wronski-tech/photonics:main` from `FORK_OWNER:dep/task-…`.
 
 ## Blockers
 
-- Fork, deploy keys and GitHub App do not exist yet (admin actions above).
-- PR creation from the fork is not implemented (see above).
+- Fork, deploy keys and GitHub App installations do not exist yet (admin actions above).
+- Fork PRs are implemented but verified only against a mocked GitHub API.
+- Test results are reported by the agent, and the agent controls pushes to the fork (see "Not implemented").
 - No branch protection on `main` without a paid plan.
 - cx23 toolchain, test database and memory headroom for the checks are unverified on the real server.

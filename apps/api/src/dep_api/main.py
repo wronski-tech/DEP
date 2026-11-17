@@ -54,7 +54,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 client=http,
                 api_url=settings.github_api_url,
             )
-            background = asyncio.create_task(run_loop(engine, github, settings.pr_poll_seconds))
+            fork_github = github.for_installation(
+                settings.github_app_fork_installation_id or str(settings.github_app_installation_id)
+            )
+            background = asyncio.create_task(run_loop(engine, github, settings.pr_poll_seconds, fork_github))
         else:
             log.warning("GitHub App not configured; pull requests stay pending until it is")
         async with mcp.session_manager.run():

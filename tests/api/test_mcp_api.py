@@ -4,10 +4,12 @@ import uuid
 
 import httpx
 import pytest
+from conftest import REDIS_URL, ToolFailed, call, mcp_client
 from redis.asyncio import Redis
 from sqlalchemy import text
 
-from conftest import REDIS_URL, ToolFailed, call, mcp_client
+from dep_api.config import Settings
+from dep_api.migrate import seed
 
 pytestmark = pytest.mark.anyio
 
@@ -61,6 +63,7 @@ async def test_photonics_is_the_only_active_project(server: str, db: object) -> 
     (photonics,) = projects
     assert photonics["repository"] == "wronski-tech/photonics"
     assert photonics["default_branch"] == "main"
+    assert photonics["fork_repository"] is None  # until an admin creates the fork
     assert photonics["allowed_modes"] == ["low", "medium", "high"]
     assert photonics["protected_paths"] == [
         "docker-compose.prod.yml", "scripts/deploy.sh", "scripts/backup.sh", "scripts/restore.sh",
@@ -75,6 +78,18 @@ async def test_photonics_runner_and_workspace(db: object) -> None:
         row = (await conn.execute(text(
             "SELECT runner_id, runner_dir, enabled, test_command FROM projects WHERE slug = 'photonics'"))).one()
     assert tuple(row) == ("dep-photonics-cx23", "/srv/amp-workspaces/photonics", True, None)
+
+
+async def test_photonics_fork_comes_from_settings_and_is_required(db: object, settings: Settings) -> None:
+    query = text("SELECT fork_owner, fork_repo_name, fork_required FROM projects WHERE slug = 'photonics'")
+    async with db.connect() as conn:  # type: ignore[attr-defined]
+        assert tuple((await conn.execute(query)).one()) == (None, None, True)
+    try:
+        await seed(db, settings.model_copy(update={"photonics_fork_repository": "dep-bot/photonics"}))  # type: ignore[arg-type]
+        async with db.connect() as conn:  # type: ignore[attr-defined]
+            assert tuple((await conn.execute(query)).one()) == ("dep-bot", "photonics", True)
+    finally:
+        await seed(db, settings)  # type: ignore[arg-type]
 
 
 async def test_photonics_checks_need_no_production_secrets(db: object) -> None:

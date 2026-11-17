@@ -1,0 +1,8 @@
+# Hosts the three Photonics network checks contact, measured through the egress proxy on 2026-11-17
+# (uv sync --frozen, pnpm install --frozen-lockfile with corepack fetching pnpm, pnpm build with
+# next/font/google). One host name per line; "*.example.com" allows subdomains only.
+pypi.org
+files.pythonhosted.org
+registry.npmjs.org
+fonts.googleapis.com
+fonts.gstatic.com

@@ -3,7 +3,7 @@
 Nothing in this runbook has been executed against the Hetzner servers yet. Follow it in order; each step
 says how to check it. The pilot project is `wronski-tech/photonics`; project-specific details (checks,
 test database, fork workflow) are in docs/pilot-photonics.md. Placeholders: `FORK_OWNER` (owner of the
-dedicated fork), `<cx33-ip>`, `<cx23-ip>`.
+dedicated fork), `<cx33-ip>`, `<exec-ip>` (the dedicated execution host; docs/execution-plane.md).
 
 ## 0. Before you start
 
@@ -69,22 +69,23 @@ curl -sS https://dep.lab.wronski.tech/healthz          # {"status":"ok"}
 curl -sS -o /dev/null -w '%{http_code}\n' https://dep.lab.wronski.tech/mcp   # 401 without a token
 ```
 
-## 3. Runner, verifier and publisher on hetzner-cx23-helsinki
+## 3. Execution plane: runner, verifier, sandbox and publisher
 
-Read the resource analysis in docs/pilot-photonics.md first: a verification of Photonics needs about
-2.5 GB of memory on top of the idle runner, which the current cx23 (3.7 GB, shared with staging apps)
-may not have. Use a larger server or stop the staging apps if the measurement on cx23 confirms it.
+On a dedicated server (target 4 vCPU / 8 GiB, Ubuntu 24.04; not cx23, which is too small for the agent
+plus a verification, see docs/execution-plane.md, Capacity). The complete procedure, with the sandbox
+filesystem, rootless Podman, firewall, seccomp and the acceptance checks, is docs/execution-plane.md,
+section 4; the steps below are the agent- and secret-related parts.
 
 ### 3.1 Amp runner (the agent)
 
-As an admin with sudo on cx23, from a checkout of this repository:
+As an admin with sudo on the execution host, from a root-owned checkout at `/opt/dep`:
 
 ```sh
 sudo infrastructure/runner/install-runner.sh
 ```
 
 It creates the unprivileged `amp-runner` user (refuses if it is in `sudo`/`docker` groups or sudoers),
-`/srv/amp-workspaces/photonics` (0750), installs the Amp CLI for that user, creates the upstream
+the group `amp-workspace` and `/srv/amp-workspaces/photonics` (2750 amp-runner:amp-workspace), installs the Amp CLI for that user, creates the upstream
 read-only deploy key and `known_hosts` from GitHub's published host keys, removes a fork key left by an
 older install, installs and enables (does not start) `amp-runner.service`, and prints the public key.
 
@@ -103,45 +104,32 @@ older install, installs and enables (does not start) `amp-runner.service`, and p
 The runner updates its own Amp CLI about hourly and restarts when idle (official behaviour). The
 dispatcher's pinned CLI only needs the runner protocol; keep the runner at or above that version.
 
-### 3.2 Verifier and publisher
-
-Put a read-only checkout of this repository at `/opt/dep` (root-owned), then:
+### 3.2 Verifier, sandbox runtime, egress proxy and publisher
 
 ```sh
+sudo /opt/dep/infrastructure/security/setup-sandbox-fs.sh --device /dev/sdb --format --apply   # XFS + quotas
 sudo /opt/dep/infrastructure/verifier/install-verifier.sh --dep-checkout /opt/dep
 ```
 
-It creates `dep-verifier` (member of `amp-runner`, to read the workspace through a read-only container
-mount) and `dep-publisher`, refuses unsafe group memberships, creates `/var/lib/dep-verifier`,
-`/var/lib/dep-publisher` (0700) and `/srv/dep-verified` (2750 dep-verifier:dep-publisher), a second
-read-only upstream key for the verifier and the fork write key for the publisher (0600, only
-dep-publisher), installs rootless Podman with subordinate IDs and a lingering user manager for
-dep-verifier, builds the sandbox image (`infrastructure/verifier/sandbox.Dockerfile`) and pulls
-`pgvector/pgvector:pg16`, syncs the DEP Python environment, writes both env files and installs and enables
-(does not start) `dep-verifier.service` and `dep-publisher.service`.
+`install-verifier.sh` creates `dep-verifier`, `dep-sandbox` (rootless Podman, no credentials),
+`dep-egress` and `dep-publisher`, refuses unsafe group memberships, generates the verifier's read-only
+upstream key and the publisher's fork write key, configures dep-sandbox's Podman (subordinate IDs,
+lingering user manager with delegated cgroup controllers, storage on the quota filesystem, API socket),
+builds the sandbox image and pulls `pgvector/pgvector:pg16`, installs the seccomp profile and the egress
+allowlist, loads the sandbox firewall (`install-firewall.sh`), writes the env files and installs and
+enables (does not start) `dep-verifier`, `dep-publisher` and `dep-egress`.
 
 1. Add the verifier key to `wronski-tech/photonics` **without** write access, and the publisher key to the
    fork **with** write access (1.3).
-2. Check the warning lines: cgroup controllers `cpu memory pids` must be delegated to
-   `user@<dep-verifier uid>.service`, otherwise container limits do not apply.
-3. Fill `/etc/dep-verifier/verifier.env` (`DEP_VERIFIER_TOKEN`) and `/etc/dep-publisher/publisher.env`
-   (`DEP_PUBLISHER_TOKEN`, `DEP_PUBLISHER_FORK_REPOSITORY`, `DEP_PUBLISHER_FORK_PUSH_URL`). Generate both
-   tokens with `openssl rand -hex 32` and set the same values on the API (step 4).
-4. Block sandbox egress to private and link-local addresses. Rootless Podman's network traffic leaves
-   through sockets owned by dep-verifier, so filter by UID (nftables; adapt to the host's firewall):
-   ```sh
-   sudo nft add table inet dep
-   sudo nft add chain inet dep out '{ type filter hook output priority 0; }'
-   sudo nft add rule inet dep out meta skuid dep-verifier ip daddr '{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 }' drop
-   sudo nft add rule inet dep out meta skuid dep-verifier ip6 daddr '{ fc00::/7, fe80::/10 }' drop
-   ```
-   Persist the rules (`/etc/nftables.conf`). Check from a sandbox:
-   `sudo -u dep-verifier XDG_RUNTIME_DIR=/run/user/$(id -u dep-verifier) podman run --rm localhost/dep-sandbox-photonics:1 python3 -c "import urllib.request; urllib.request.urlopen('http://169.254.169.254/', timeout=3)"`
-   must fail, and the same against `https://pypi.org/` must succeed.
-5. Smoke-test the sandbox as dep-verifier: `podman run --rm --network none --user 10001:10001 --cap-drop ALL
-   --read-only localhost/dep-sandbox-photonics:1 sh -c 'id; ls /var/lib/dep-publisher; cat /proc/self/status | grep -E "CapEff|NoNewPrivs"'`
-   (expect uid 10001, no access, CapEff 0).
-6. `sudo systemctl start dep-verifier dep-publisher`; `journalctl -u dep-verifier -u dep-publisher -f`
+2. Fill `/etc/dep-verifier/verifier.env` (`DEP_VERIFIER_TOKEN`; add the Control Plane to
+   `DEP_VERIFIER_EGRESS_CANARIES`) and `/etc/dep-publisher/publisher.env` (`DEP_PUBLISHER_TOKEN`,
+   `DEP_PUBLISHER_FORK_REPOSITORY`, `DEP_PUBLISHER_FORK_PUSH_URL`); set `DEP_EGRESS_DENY_NETWORKS` in
+   `/etc/dep-egress/egress.env`. Generate both tokens with `openssl rand -hex 32` and set the same values
+   on the API (step 4). Every setting is documented in `infrastructure/verifier/examples/`.
+3. `sudo systemctl start dep-egress`, then all three must exit 0:
+   `check-host.sh`, `check-sandbox.sh`, `check-network.sh --control-plane <cx33-ip>:443 --control-plane <cx33-ip>:22`
+   (in `infrastructure/security/`).
+4. `sudo systemctl start dep-verifier dep-publisher`; `journalctl -u dep-verifier -u dep-publisher -f`
    shows `verifier started` and `publisher started`.
 
 ## 4. Control plane on hetzner-cx33-helsinki (Coolify)
@@ -155,7 +143,7 @@ dep-verifier, builds the sandbox image (`infrastructure/verifier/sandbox.Dockerf
    `DEP_PHOTONICS_FORK_REPOSITORY=FORK_OWNER/photonics`, and the four `DEP_GITHUB_APP_*` values
    (including `DEP_GITHUB_APP_FORK_INSTALLATION_ID`), and `DEP_VERIFIER_TOKEN` / `DEP_PUBLISHER_TOKEN` (the
    values from step 3.2). The verifier and publisher reach `https://dep.lab.wronski.tech/internal/*`; if
-   Coolify's proxy can restrict paths by source IP, allow `/internal/` only from cx23. Mark secrets as secret/locked in Coolify so they are hidden in the UI and logs.
+   Coolify's proxy can restrict paths by source IP, allow `/internal/` only from the execution host's address. Mark secrets as secret/locked in Coolify so they are hidden in the UI and logs.
 4. Domains: set only the `api` service's domain to `https://dep.lab.wronski.tech:8000` (Coolify syntax:
    the port is the container port). Leave postgres, redis, and dispatcher without domains. Do not add
    port mappings: the compose file publishes no host ports.
@@ -227,20 +215,25 @@ Test a restore into a scratch database at least once:
 
 ## 8. Operations
 
-- Logs: Coolify UI (JSON lines; `task_id` in every task log), `journalctl -u amp-runner` on cx23.
+- Logs: Coolify UI (JSON lines; `task_id` in every task log), `journalctl -u amp-runner -u dep-verifier
+  -u dep-publisher -u dep-egress` on the execution host. Sandbox firewall drops: `nft list table inet
+  dep_sandbox`. Disk: `xfs_quota -x -c 'report -p -h' /srv/dep-sandbox`. Daily: `check-host.sh` (read-only).
 - Task history: `list_task_events`, or SQL on `task_events`.
 - Rotate `DEP_API_TOKEN` / `AMP_API_KEY`: change in Coolify, redeploy the service. Rotate the runner token
   in `/etc/amp-runner/runner.env`, `systemctl restart amp-runner` (when idle).
 - Upgrade the Amp SDK: bump `@ampcode/sdk` and `@ampcode/cli` together in `apps/dispatcher/package.json`,
   `npm install`, run the dispatcher tests and the live integration test, then deploy.
 - Stop all agent work quickly: stop the dispatcher in Coolify (running tasks are adopted and stopped
-  cleanly on the next start), or `systemctl stop amp-runner` on cx23.
+  cleanly on the next start), or `systemctl stop amp-runner` on the execution host.
 - Stop verification or publication: `systemctl stop dep-verifier` (a claimed run stops heartbeating; the
   API reaper returns it to `pending` or fails it after the attempt limit) and `systemctl stop dep-publisher`
   (nothing is pushed; a waiting publication fails after `DEP_VERIFICATION_PENDING_TIMEOUT_MINUTES`,
-  default 120). Unclaimed verifications fail after the same timeout. Leftover sandboxes: `sudo -u dep-verifier podman ps -a
-  --filter name=dep-v-`. Logs: `journalctl -u dep-verifier -u dep-publisher`.
+  default 120). Unclaimed verifications fail after the same timeout. Leftover sandboxes:
+  `sudo -u dep-verifier env CONTAINER_HOST=unix:///run/dep-sandbox/podman.sock podman --remote ps -a --filter label=dep.verifier=1`
+  (the verifier removes them when it starts). Stop all sandbox networking at once: `systemctl stop dep-egress`.
 - Rotate `DEP_VERIFIER_TOKEN` / `DEP_PUBLISHER_TOKEN`: change on the API and in the matching env file on
-  cx23, then restart the API and the service.
+  the execution host, then restart the API and the service.
+- Update the sandbox image or base images: docs/execution-plane.md, section 15 (the firewall blocks
+  registries for dep-sandbox).
 - Rollback: redeploy the previous commit in Coolify. Migrations are forward-only; take a dump before
   deploying a commit that adds one.

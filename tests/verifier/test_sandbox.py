@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from dep_api.verifier.sandbox import ContainerRuntime, Limits, Mount, RunResult, RunSpec
+from dep_api.verifier.sandbox import ContainerRuntime, Limits, Mount, RunResult, RunSpec, SandboxError
 from dep_api.verifier.verify import _step
 
 RUNTIME = os.environ.get("DEP_TEST_CONTAINER_RUNTIME", "docker")
@@ -215,3 +215,27 @@ def test_secret_values_are_scrubbed_from_recorded_output() -> None:
     r = run("echo password=s3cr3t-db-pass token=ghp_abcdef123456", limits=Limits(timeout_s=30))
     step = _step(0, "x", False, r, ["s3cr3t-db-pass"])
     assert "s3cr3t-db-pass" not in step.stdout and "ghp_abcdef123456" not in step.stdout
+
+
+def test_runtime_options_for_rootless_podman_are_rendered() -> None:
+    """The arguments the verifier passes on the runner host (rootless Podman through dep-sandbox's
+    socket). Their effect is checked on a real host by infrastructure/security/check-sandbox.sh."""
+    rt = ContainerRuntime("podman", container_host="unix:///run/dep-sandbox/podman.sock",
+                          seccomp_profile="/etc/dep-verifier/seccomp.json")
+    args = rt.create_args(RunSpec(image=IMAGE, command="true", name_prefix="x", group_add="keep-groups"), "x")
+    pairs = list(zip(args, args[1:]))
+    assert ("--security-opt", "seccomp=/etc/dep-verifier/seccomp.json") in pairs
+    assert ("--security-opt", "no-new-privileges") in pairs and ("--cap-drop", "ALL") in pairs
+    assert "--annotation" in args and "run.oci.keep_original_groups=1" in args and "--group-add" not in args
+    assert rt._env()["CONTAINER_HOST"] == "unix:///run/dep-sandbox/podman.sock"
+    assert rt.tmpfs_owned("/d", "999", "999", "rw,mode=0700") == "/d:rw,mode=0700,U"
+    assert ContainerRuntime("docker").tmpfs_owned("/d", "999", "999", "rw") == "/d:rw,uid=999,gid=999"
+
+
+def test_an_unloadable_seccomp_profile_fails_instead_of_running_unconfined(tmp_path: Path) -> None:
+    bad = tmp_path / "seccomp.json"
+    bad.write_text("{not json")
+    rt = ContainerRuntime(RUNTIME, seccomp_profile=str(bad))
+    with pytest.raises(SandboxError):
+        asyncio.run(rt.run(RunSpec(image=IMAGE, command="true", name_prefix="dep-test", limits=Limits(timeout_s=30))))
+    assert leftovers() == ""

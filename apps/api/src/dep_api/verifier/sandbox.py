@@ -6,8 +6,10 @@ or the default bridge for the policy's network commands) and environment variabl
 verifier itself. The container runtime CLI is started with a minimal environment, so nothing from the
 verifier's own environment (its DEP token, for example) can reach a container by accident.
 
-Works with Docker and Podman. On the runner host, rootless Podman under the dep-verifier user is the
-supported setup (docs/security.md): a container escape then lands in that unprivileged user, not root.
+Works with Docker and Podman. On the runner host the supported setup is rootless Podman owned by the
+dep-sandbox user, which holds no credentials; the verifier reaches it only through its API socket
+(CONTAINER_HOST). A container escape then lands in dep-sandbox, not root and not the verifier, and
+dep-sandbox's network is restricted by the host firewall (docs/execution-plane.md).
 """
 
 import asyncio
@@ -54,6 +56,8 @@ class RunSpec:
     env: dict[str, str] = field(default_factory=dict)
     workdir: str = "/"
     user: str = "10001:10001"
+    # A numeric GID (Docker), or "keep-groups": keep the runtime user's supplementary groups (crun
+    # annotation; works with local and remote Podman).
     group_add: str | None = None
     limits: Limits = Limits()
     labels: dict[str, str] = field(default_factory=dict)
@@ -108,12 +112,25 @@ class RunResult:
 
 
 class ContainerRuntime:
-    def __init__(self, binary: str = "docker") -> None:
+    def __init__(self, binary: str = "docker", *, container_host: str | None = None,
+                 seccomp_profile: str | None = None) -> None:
         self.binary = binary
+        self.container_host = container_host
+        # An explicit profile makes the runtime fail instead of silently running without one.
+        self.seccomp_profile = seccomp_profile
 
     def _env(self) -> dict[str, str]:
         keep = ("PATH", "HOME", "XDG_RUNTIME_DIR", "DOCKER_HOST", "CONTAINER_HOST", "DBUS_SESSION_BUS_ADDRESS")
-        return {k: v for k, v in os.environ.items() if k in keep}
+        env = {k: v for k, v in os.environ.items() if k in keep}
+        if self.container_host:
+            env["CONTAINER_HOST"] = self.container_host
+        return env
+
+    def _security(self) -> list[str]:
+        args = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
+        if self.seccomp_profile:
+            args += ["--security-opt", f"seccomp={self.seccomp_profile}"]
+        return args
 
     async def _cli(self, *args: str, timeout: float = 120, check: bool = True) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
@@ -137,14 +154,16 @@ class ContainerRuntime:
             "create", "--name", name, "--label", LABEL, "--init",
             "--user", spec.user, "--workdir", spec.workdir,
             "--network", spec.network,
-            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            *self._security(),
             "--read-only", "--tmpfs", f"/tmp:rw,nosuid,nodev,size={lim.tmpfs_mb}m",
             "--memory", f"{lim.memory_mb}m", "--memory-swap", f"{lim.memory_mb}m",
             "--cpus", str(lim.cpus), "--pids-limit", str(lim.pids),
             "--ulimit", "core=0", "--ipc", "private", "--hostname", "sandbox",
             "--log-driver", "none", "--pull", "never",
         ]
-        if spec.group_add:
+        if spec.group_add == "keep-groups":
+            args += ["--annotation", "run.oci.keep_original_groups=1"]
+        elif spec.group_add:
             args += ["--group-add", spec.group_add]
         for key, value in spec.labels.items():
             args += ["--label", f"{key}={value}"]
@@ -231,14 +250,21 @@ class ContainerRuntime:
         await self._cli("network", "rm", "--force", name, check=False)
 
     async def start_service(self, name: str, image: str, *, network: str, alias: str, env: dict[str, str],
-                            user: str, tmpfs: list[str], memory_mb: int, pids: int,
+                            user: str, tmpfs: list[str], memory_mb: int, pids: int, cpus: float,
+                            log_driver: str = "none", log_max_size: str = "8m",
                             command: Sequence[str] = ()) -> None:
         args = [
             "run", "--detach", "--name", name, "--label", LABEL, "--network", network, "--network-alias", alias,
-            "--user", user, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
+            "--user", user, *self._security(), "--read-only",
             "--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m", "--pids-limit", str(pids),
-            "--log-driver", "none", "--pull", "never",
+            "--cpus", str(cpus), "--log-driver", log_driver, "--pull", "never",
         ]
+        if log_driver != "none":
+            # Bounded and removed with the container: k8s-file (Podman) truncates at max-size; json-file
+            # (Docker) keeps at most two files of max-size.
+            args += ["--log-opt", f"max-size={log_max_size}"]
+            if log_driver == "json-file":
+                args += ["--log-opt", "max-file=2"]
         for t in tmpfs:
             args += ["--tmpfs", t]
         for key, value in env.items():
@@ -247,6 +273,16 @@ class ContainerRuntime:
 
     async def exec(self, name: str, *argv: str, timeout: float = 60) -> tuple[int, str, str]:
         return await self._cli("exec", name, *argv, timeout=timeout, check=False)
+
+    def tmpfs_owned(self, path: str, uid: str, gid: str, options: str) -> str:
+        """A tmpfs mount owned by uid:gid inside the container: Docker takes uid=/gid=, Podman the U flag
+        (chown to the container user; it rejects uid=/gid=)."""
+        owner = "U" if Path(self.binary).name == "podman" else f"uid={uid},gid={gid}"
+        return f"{path}:{options},{owner}"
+
+    async def logs_tail(self, name: str, lines: int = 200) -> str:
+        code, out, err = await self._cli("logs", "--tail", str(lines), name, check=False)
+        return (out + err) if code == 0 else ""
 
     async def remove_leftovers(self) -> None:
         """Remove containers and networks of an earlier verifier process that died mid-run."""

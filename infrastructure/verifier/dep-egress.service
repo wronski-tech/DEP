@@ -1,0 +1,52 @@
+# DEP egress proxy: the only way sandbox network checks reach the internet. Installed by
+# install-verifier.sh. Sandbox containers (user dep-sandbox) may connect only to this port on the host's
+# loopback (nftables table inet dep_sandbox); the proxy allows CONNECT to allowlisted host names on
+# port 443 that resolve to public addresses (apps/api/src/dep_api/egress_proxy.py).
+[Unit]
+Description=DEP egress proxy for sandbox network checks
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dep-egress
+Group=dep-egress
+EnvironmentFile=-/etc/dep-egress/egress.env
+Environment=PATH=/usr/bin:/bin
+WorkingDirectory=/
+ExecStart=@DEP_CHECKOUT@/apps/api/.venv/bin/python -m dep_api.egress_proxy
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallArchitectures=native
+InaccessiblePaths=-/var/lib/dep-verifier -/var/lib/dep-publisher -/var/lib/dep-sandbox -/etc/dep-verifier -/etc/dep-publisher -/etc/amp-runner -/var/lib/amp-runner -/srv
+ReadOnlyPaths=/etc/dep-egress
+UMask=0077
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

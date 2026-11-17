@@ -14,26 +14,30 @@ ChatGPT ──MCP (Streamable HTTP, Bearer)──▶ api (FastAPI + MCP SDK) ─
                                                                               (@ampcode/sdk)
                                                                                    │ executor: "runner"
                                                                                    ▼
-                                               Amp runner dep-photonics-cx23 (amp-runner): commits only
-                                               dep-verifier (sandboxed checks) ◀──/internal──▶ api
+                                     execution host: Amp runner dep-photonics-cx23 (amp-runner): commits only
+                                               dep-verifier ◀──/internal──▶ api
+                                                 └─ socket ─▶ dep-sandbox (rootless Podman, firewalled)
                                                dep-publisher ──git push <verified sha>──▶ fork on GitHub
 ```
 
 More detail: [docs/architecture.md](docs/architecture.md) · deployment: [docs/runbook.md](docs/runbook.md) ·
-security: [docs/security.md](docs/security.md) · test evidence and limitations: [docs/status.md](docs/status.md).
+execution plane (runner host hardening, firewall, sandbox, acceptance checks):
+[docs/execution-plane.md](docs/execution-plane.md) · security: [docs/security.md](docs/security.md) · test
+evidence and limitations: [docs/status.md](docs/status.md).
 
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| `apps/api/` | Python 3.13 FastAPI app: `/healthz`, `/readyz`, MCP at `/mcp`, bearer auth, PR worker, internal verifier/publisher endpoints; also the verifier (`python -m dep_api.verifier`) and publisher (`python -m dep_api.publisher`) |
+| `apps/api/` | Python 3.13 FastAPI app: `/healthz`, `/readyz`, MCP at `/mcp`, bearer auth, PR worker, internal verifier/publisher endpoints; also the verifier (`python -m dep_api.verifier`), publisher (`python -m dep_api.publisher`) and sandbox egress proxy (`python -m dep_api.egress_proxy`) |
 | `apps/dispatcher/` | TypeScript worker on `@ampcode/sdk`: claims tasks, runs Amp on the runner, persists results |
 | `database/migrations/`, `database/seeds/` | SQL schema and the Photonics pilot seed (docs/pilot-photonics.md) |
 | `config/execution-policy.json` | Platform guard rails the dispatcher enforces (allowed runners, modes, limits) |
 | `prompts/` | Task, follow-up, and stop prompts sent to Amp |
 | `infrastructure/docker/` | Compose deployment, dev Compose, Dockerfiles |
 | `infrastructure/runner/` | systemd unit, install script, and push guard hook for the runner host |
-| `infrastructure/verifier/` | verifier and publisher units, install script, Photonics sandbox image |
+| `infrastructure/verifier/` | verifier, publisher and egress units, install script, dep-sandbox Podman configuration, Photonics sandbox image, example env files |
+| `infrastructure/security/` | execution host: read-only preflight, sandbox and network acceptance checks, sandbox filesystem with XFS quotas, nftables firewall (install, rollback), seccomp profile, egress allowlist |
 | `tests/` | API, verifier (git, sandbox), dispatcher, runner hook, and live end-to-end tests |
 
 ## MCP tools
@@ -79,6 +83,9 @@ docker compose -f infrastructure/docker/docker-compose.dev.yml up -d --wait
                                                                  # verifier git + sandbox + flow (needs Docker)
 (cd apps/dispatcher && npx tsc --noEmit && npm test)             # dispatcher (Amp SDK mocked)
 bash tests/runner/pre-push.test.sh                               # push guard hook with real git
+# On the execution host only (root; changes nothing except throwaway containers):
+sudo infrastructure/security/check-host.sh && sudo infrastructure/security/check-sandbox.sh \
+  && sudo infrastructure/security/check-network.sh --control-plane <cx33-ip>:443
 # Live, billed, opt-in: real API + dispatcher + Amp runner + git remote
 (cd apps/api && DEP_IT_MCP_URL=... DEP_IT_TOKEN=... DEP_IT_GIT_REMOTE=... uv run pytest ../../tests/integration -v -s)
 ```

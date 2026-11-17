@@ -35,11 +35,32 @@ class VerifierSettings(BaseSettings):
     verified_dir: Path
 
     runtime: str = "podman"
+    # Socket of the container runtime: on the runner host the rootless Podman API of the dep-sandbox user
+    # (unix:///run/dep-sandbox/podman.sock). None: the runtime's default for the current user.
+    container_host: str | None = Field(default=None, pattern=r"^unix:///[A-Za-z0-9._/-]+$")
+    # Seccomp profile passed to every container (infrastructure/security/seccomp/dep-sandbox.json).
+    seccomp_profile: Path | None = None
     sandbox_image: str
     sandbox_user: str = Field(default="10001:10001", pattern=r"^[0-9]{1,10}:[0-9]{1,10}$")
     # Lets the export container read the agent's workspace: a numeric GID (Docker) or "keep-groups"
-    # (rootless Podman with crun, keeps dep-verifier's membership in the amp-runner group).
+    # (rootless Podman with crun: keeps the runtime user's supplementary groups, so dep-sandbox's
+    # membership in amp-workspace; the mount is read-only).
     export_group: str | None = Field(default=None, pattern=r"^([0-9]{1,10}|keep-groups)$")
+
+    # Network of the policy's network commands: "pasta" for rootless Podman (traffic leaves as the
+    # dep-sandbox user and is limited by the host firewall), "bridge" for Docker in tests.
+    network_mode: str = Field(default="pasta", pattern=r"^(pasta|bridge|slirp4netns)$")
+    # HTTP proxy the network commands must use (the allowlisting egress proxy), as seen from inside the
+    # container. Its host and port are also what the egress self-test expects to be reachable.
+    egress_proxy: str | None = Field(default=None, pattern=r"^http://[A-Za-z0-9.-]+:[0-9]{1,5}$")
+    # Destinations the egress self-test must find unreachable from a network container before any
+    # network command runs (host:port, TCP). Empty disables the self-test.
+    egress_canaries: list[str] = []
+
+    # Disk: the work directory must sit on a filesystem whose reported size (an XFS project quota shows
+    # as the filesystem size) is at most this many MiB; 0 disables the check (tests only).
+    work_quota_max_mb: int = Field(default=0, ge=0)
+    min_free_mb: int = Field(default=2048, ge=0)
 
     # Ephemeral PostgreSQL for the checks, on a per-run internal network; None disables it.
     db_image: str | None = None
@@ -49,6 +70,10 @@ class VerifierSettings(BaseSettings):
     db_user: str = Field(default="999:999", pattern=r"^[0-9]{1,10}:[0-9]{1,10}$")
     # Includes the database files (tmpfs). 512 MB was too little for Photonics' 360 tests (measured).
     db_memory_mb: int = Field(default=1024, ge=256)
+    db_cpus: float = Field(default=1.0, gt=0)
+    # Bounded database log, deleted with the container: "k8s-file" (Podman) or "json-file" (Docker).
+    db_log_driver: str = Field(default="k8s-file", pattern=r"^(k8s-file|json-file|none)$")
+    db_log_max_mb: int = Field(default=8, ge=1, le=64)
 
     memory_mb: int = Field(default=2048, ge=256)
     cpus: float = Field(default=1.5, gt=0)
@@ -76,6 +101,15 @@ class VerifierSettings(BaseSettings):
         if not (value.startswith("https://") or value.startswith(("http://127.0.0.1", "http://localhost"))):
             raise ValueError("must use https (plain http only for localhost)")
         return value.rstrip("/")
+
+    @field_validator("egress_canaries")
+    @classmethod
+    def _canaries(cls, value: list[str]) -> list[str]:
+        for item in value:
+            host, _, port = item.rpartition(":")
+            if not host or not port.isdigit() or not all(c.isalnum() or c in ".-[]:" for c in host):
+                raise ValueError(f"invalid canary {item!r}, expected host:port")
+        return value
 
     @field_validator("db_env_vars")
     @classmethod

@@ -45,8 +45,16 @@ if [ -n "$(find /etc/sudoers /etc/sudoers.d -type f -exec grep -l "^[^#]*\b$RUNN
 	exit 1
 fi
 
-# 2. Workspace directory, owned by the runner and closed to other users.
-install -d -o "$RUNNER_USER" -g "$RUNNER_USER" -m 0750 /srv/amp-workspaces "$WORKSPACE"
+# 2. Workspace directory, owned by the runner and closed to other users. Its group is amp-workspace, which
+#    grants read access to the workspace tree only (setgid, so new files inherit the group; the unit's
+#    UMask 0027 keeps them group-readable, never group-writable). The DEP sandbox user joins
+#    amp-workspace to export the agent's branch read-only; it must never join amp-runner, which can read
+#    /etc/amp-runner/runner.env (the runner's Amp token).
+getent group amp-workspace >/dev/null || groupadd --system amp-workspace
+install -d -o "$RUNNER_USER" -g amp-workspace -m 2750 /srv/amp-workspaces "$WORKSPACE"
+chgrp -R amp-workspace /srv/amp-workspaces
+find /srv/amp-workspaces -type d -exec chmod g+s,g-w {} +
+chmod -R g-w,o-rwx /srv/amp-workspaces
 
 # 3. Amp CLI for the runner user (official installer; installs under the runner's home).
 if [ ! -x "$RUNNER_HOME/.local/bin/amp" ]; then

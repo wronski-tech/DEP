@@ -2,8 +2,37 @@
 
 > Since the Photonics pilot configuration (docs/pilot-photonics.md) the active project is `photonics` on
 > runner `dep-photonics-cx23`. The evidence under "Acceptance tests" was recorded for the earlier
-> CookieOnce placeholder configuration and is kept unchanged as history. Phase 2.3 (independent
-> verification) is summarised in the next section.
+> CookieOnce placeholder configuration and is kept unchanged as history. Phases 2.4 (execution plane
+> hardening) and 2.3 (independent verification) are summarised in the next sections.
+
+## Phase 2.4: execution plane hardening (2026-11-17)
+
+Recorded in an Amp orb (Debian 13, kernel 6.1, systemd 257, Podman 5.4.2, crun 1.21, nftables 1.1.3,
+loop-mounted XFS). **Not** the target Ubuntu 24.04 host; nothing was deployed and no real server,
+firewall, GitHub resource or secret was touched. Details: docs/execution-plane.md.
+
+| Control | How it was verified (orb) | Result |
+| --- | --- | --- |
+| Rootless Podman as dep-sandbox, driven through its socket | install scripts run for real (runner, sandbox FS, verifier) in order, twice | ✅ installs, second run changes nothing |
+| cgroup v2 limits | host cgroup values of a container; OOM at 64 MiB; fork loop at 32 PIDs; CPU usage under `--cpus 0.5` | ✅ memory.max/swap 0/cpu.max/pids.max as set, OOM 137, throttled to 0.5 CPU |
+| Network isolation | `check-network.sh`: 32 probes (host loopback and pasta mapping, host IPs, gateway, metadata ×5, RFC 1918, CGNAT, ULA, link-local, Control Plane stand-in, Docker PostgreSQL, internet, other containers, proxy allow/deny, DNS) | ✅ 32/32; control run without the firewall: 7 fail |
+| Fail-closed egress | verifier self-test with and without the firewall; flow test with Docker's bridge | ✅ refuses when any canary is reachable |
+| Seccomp | real syscalls in a container with the runtime default and with `dep-sandbox.json` | ✅ unshare, mount, setns, keyctl, ptrace denied; fork/exec, Photonics fine |
+| AppArmor | – | ⚠️ not testable (no AppArmor in the orb kernel); not applied by rootless Podman |
+| Disk quota | XFS project quota; container fills workspace; verifier refuses without quota | ✅ ENOSPC at the quota, root untouched |
+| PostgreSQL sandbox, bounded logs | rootless run; flow test with a failing check | ✅ log tail without credentials |
+| Host preflight (read-only) | `check-host.sh` on the installed orb | ✅ 61 PASS, 0 FAIL, 4 WARN |
+| Sandbox smoke test | `check-sandbox.sh` | ✅ 47/47 |
+| Full Photonics verification, target layout | installed `dep-verifier.service` against a stand-in API | ✅ 11/11 passed |
+
+```
+(cd apps/api && uv run pytest -q)                 167 passed, 0 failed, 0 skipped
+mypy --strict apps/api/src/dep_api                no issues (23 files)
+(cd apps/dispatcher && npx tsc --noEmit && npm test)   ok · 40 passed
+bash tests/runner/pre-push.test.sh                6/6 ok
+shellcheck -S warning (new and changed scripts)   clean (SC2319, SC2054 excluded: intended)
+systemd-analyze verify (4 units)                  ok
+```
 
 ## Phase 2.3: trusted verifier, sandbox and publisher (2026-11-17)
 

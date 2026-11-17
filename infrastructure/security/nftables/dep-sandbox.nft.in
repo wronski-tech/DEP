@@ -1,0 +1,62 @@
+#!/usr/sbin/nft -f
+# DEP execution plane: egress policy for sandbox containers (docs/execution-plane.md, "Network").
+#
+# Template rendered by install-firewall.sh (SANDBOX_UID, PROXY_PORT, DNS_SERVERS_V4,
+# DNS_SERVERS_V6_ELEMENTS, each between @ signs). It owns only the table `inet dep_sandbox` and never touches any other table, so
+# it coexists with ufw, Docker, Hetzner's or an admin's own rules. Loading it again replaces the table
+# atomically (the `table` + `delete table` + `table` sequence below), which makes it idempotent.
+#
+# Why by UID: every packet a rootless Podman container sends leaves the host from a process owned by
+# dep-sandbox (pasta for network checks; nothing for --network none; netavark internal networks are
+# inside dep-sandbox's namespace and have no route out). So "socket owner is dep-sandbox" covers the
+# containers and nothing else; the verifier, publisher and agent run as other users.
+#
+# Policy for dep-sandbox sockets:
+#   - loopback: only the egress proxy port (PROXY_PORT). pasta delivers a container's connection to
+#     its host-loopback address (169.254.1.2) through the host's loopback interface, using the host's
+#     primary address as the destination, not 127.0.0.1 (verified with counters); so the rule matches
+#     any destination on "lo" and the proxy must listen on 0.0.0.0 or that address. Every other local
+#     service is reachable otherwise (verified);
+#   - DNS: only to the configured resolvers, UDP and TCP 53 (pasta forwards container DNS to them);
+#   - everything else is dropped and counted: the internet directly, private ranges, the host's own
+#     addresses, link-local and the metadata service, the Control Plane.
+# Inbound to dep-sandbox: rootless containers cannot publish ports without pasta -t, which the verifier
+# never uses; the input chain still drops new connections to sockets owned by dep-sandbox.
+
+table inet dep_sandbox
+delete table inet dep_sandbox
+
+table inet dep_sandbox {
+	set dns4 {
+		type ipv4_addr
+		elements = { @DNS_SERVERS_V4@ }
+	}
+	set dns6 {
+		type ipv6_addr
+		@DNS_SERVERS_V6_ELEMENTS@
+	}
+
+	chain output {
+		type filter hook output priority filter - 10; policy accept;
+
+		meta skuid != @SANDBOX_UID@ accept
+
+		ct state established,related accept
+
+		# The egress proxy on the host's loopback: the only open local port.
+		oifname "lo" tcp dport @PROXY_PORT@ counter accept comment "egress proxy"
+		oifname "lo" counter drop comment "host loopback"
+
+		# Name resolution through the configured resolvers only.
+		ip daddr @dns4 meta l4proto { udp, tcp } th dport 53 accept
+		ip6 daddr @dns6 meta l4proto { udp, tcp } th dport 53 accept
+
+		# Everything else, including the internet: the network checks go through the proxy.
+		counter drop comment "everything else"
+	}
+
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+		ct state new meta skuid @SANDBOX_UID@ counter drop comment "inbound to sandbox sockets"
+	}
+}

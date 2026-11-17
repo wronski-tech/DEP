@@ -19,15 +19,20 @@
                          │                     └─ execute({executor:"runner", runnerId, runnerDir, ...})  │
                          └───────────────────────────────────────────┬────────────────────────────────────┘
                                                                      │ Amp service (ampcode.com)
-                         ┌──────────── hetzner-cx23-helsinki (execution plane) ─────────────────────────────┐
+                         ┌──────── dedicated execution host (4 vCPU / 8 GiB, untrusted code) ───────────────┐
                          │ amp-runner.service (user amp-runner): the Amp agent                               │
                          │   /srv/amp-workspaces/photonics, upstream read-only key, NO push key: commits only │
                          │                                                                                   │
-                         │ dep-verifier.service (user dep-verifier, rootless Podman)  ◀──HTTPS /internal/───┼── api
-                         │   export container (workspace read-only) ─▶ bundle ─▶ trusted repo (own RO key)   │
-                         │   protected paths ─▶ sandbox containers, one per check ─▶ /srv/dep-verified bundle│
+                         │ dep-verifier.service (user dep-verifier, no runtime)       ──HTTPS /internal/───▶┼── api
+                         │   trusted repo (own RO key), protected paths ─▶ /srv/dep-verified bundle          │
+                         │   │ Podman API socket /run/dep-sandbox/podman.sock                                │
+                         │   ▼                                                                               │
+                         │ dep-sandbox (rootless Podman, no credentials)                                     │
+                         │   export container (workspace read-only), one container per check, test DB       │
+                         │   network: nftables by UID ─▶ only dep-egress :3128 and DNS                       │
+                         │ dep-egress.service (allowlisting HTTPS proxy)  ──443 to allowlisted hosts──────▶ │── PyPI, npm, fonts
                          │                                                                                   │
-                         │ dep-publisher.service (user dep-publisher)                 ◀──HTTPS /internal/───┼── api
+                         │ dep-publisher.service (user dep-publisher)                 ──HTTPS /internal/───▶┼── api
                          │   verified bundle ─▶ re-check ─▶ git push <sha>:dep/task-* (only fork write key)  │──▶ fork
                          └───────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -95,12 +100,15 @@ start_amp_task ─▶ queued ──claim──▶ running ──▶ succeeded   
 
 ## Verification and publication
 
-Three roles on the runner host, each its own system user (details and permissions in docs/security.md):
+Roles on the execution plane (the dedicated runner host), each its own system user (details, network
+boundaries and the threat model in docs/execution-plane.md; permissions in docs/security.md):
 
 | Role | User | May | Holds |
 | --- | --- | --- | --- |
 | Amp agent | `amp-runner` | read the upstream, edit and commit in its workspace | upstream read-only key, its Amp token |
-| Verifier | `dep-verifier` | export commits, run sandboxes, write verified bundles | its own upstream read-only key, verifier token |
+| Verifier | `dep-verifier` | export commits and run checks through the sandbox runtime's socket, write verified bundles | its own upstream read-only key, verifier token |
+| Sandbox runtime | `dep-sandbox` | own rootless Podman; every container runs in its user namespace | nothing; network limited to the egress proxy by the host firewall |
+| Egress proxy | `dep-egress` | relay HTTPS to allowlisted hosts for the network checks | nothing |
 | Publisher | `dep-publisher` | push a verified SHA to the fork | fork write key, publisher token |
 
 The verifier and publisher talk only to the API's `/internal/*` endpoints, each with its own token; the
@@ -113,7 +121,8 @@ endpoints take identifiers and reports, never commands, paths, URLs or push targ
    project's test policy (`test_commands`, `network_test_commands`, `protected_paths`, policy version)
    and stores its SHA-256 `policy_hash`.
 2. Check the job against the verifier's local configuration (project, repository, default branch) and
-   recompute the policy hash.
+   recompute the policy hash. Refuse to start when the work directory has no disk quota or too little
+   free space.
 3. Export the task branch from the agent's workspace with `git bundle create`, inside a sandbox
    container that mounts the workspace read-only. The verifier never runs git on the agent's repository
    itself, so its `.git/config` and hooks (for example `core.fsmonitor`) cannot run code outside a sandbox.
@@ -127,11 +136,14 @@ endpoints take identifiers and reports, never commands, paths, URLs or push targ
 6. Check out the commit in the trusted repository (must be clean), bundle it, and clone that bundle into a
    fresh sandbox workspace. Start a throwaway PostgreSQL (pgvector) on a per-run `--internal` network.
 7. Run every configured check, in order, each in its own container (`/bin/sh -c <command>` from the
-   policy only): non-root UID 10001, no capabilities, `no-new-privileges`, read-only root filesystem,
-   memory, CPU and PID limits, per-command timeout, capped output. Checks listed in
-   `network_test_commands` get the default bridge (dependency downloads) and no database; all others get
-   only the internal network with the database. The first failure stops the run; later checks are
-   recorded as `skipped`.
+   policy only): non-root UID 10001, no capabilities, `no-new-privileges`, hardened seccomp profile,
+   read-only root filesystem, memory, CPU and PID limits, per-command timeout, capped output. Checks listed
+   in `network_test_commands` get pasta networking, whose only reachable destination is the allowlisting
+   egress proxy (host firewall), plus the proxy variables, and no database; before the first of them the
+   verifier proves from a container that canary destinations (host services, metadata, private ranges,
+   the Control Plane, the internet directly) are closed, and stops otherwise. All other checks get only
+   the internal network with the database. The first failure stops the run; later checks are recorded
+   as `skipped`. When a check that had the database fails, the database's bounded log tail is appended.
 8. Re-check the trusted checkout (same SHA, clean) and the policy hash. On success, write
    `/srv/dep-verified/<verification id>.bundle` with the verified commit and its base, for the publisher.
 9. Report every check (exit code, timeout, signal, timestamps, capped and scrubbed output, container

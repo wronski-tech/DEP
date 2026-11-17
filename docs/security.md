@@ -27,7 +27,7 @@ Status: ✅ implemented and tested · 🔧 implemented, needs deployment-time ac
 - ✅ GitHub App key only on the API. Settings use `SecretStr`, so values never appear in reprs or logs.
 - ✅ Logs are JSON; known token shapes (`sgamp_…`, `gh?_…`, `Bearer …`) and connection strings are redacted in both services, and in task events copied from Amp output.
 - ✅ No secrets in the database, images, or repository (`.env.example` has empty values).
-- ⚠️ The runner needs its own Amp access token (`/etc/amp-runner/runner.env`, root:amp-runner 0640). Amp threads on a runner inherit the runner's environment, so an agent on cx23 could read that token. Use a dedicated, revocable token (or a service account) for the runner, never the dispatcher's.
+- ⚠️ The runner needs its own Amp access token (`/etc/amp-runner/runner.env`, root:amp-runner 0640). Amp threads on a runner inherit the runner's environment, so the agent on the execution host can read that token. Use a dedicated, revocable token (or a service account) for the runner, never the dispatcher's.
 - ✅ The agent's only key is the upstream read-only deploy key. The fork write key exists only in `/var/lib/dep-publisher/.ssh` (0600 dep-publisher), hidden from the runner unit with `InaccessiblePaths`; install-runner.sh deletes a fork key left by older installs (permissions checked in an Ubuntu 24.04 container: amp-runner and dep-verifier are denied).
 
 **Repository safety**
@@ -40,32 +40,33 @@ Status: ✅ implemented and tested · 🔧 implemented, needs deployment-time ac
 - ✅ Protected paths are checked three times by code: by the verifier before any check runs, by the publisher before the push, and by the API on the GitHub diff before the PR.
 - ✅ The GitHub App needs only Metadata (read), Contents (read), Pull requests (read/write), installed on the upstream's account (only `photonics`) and on the fork's account (only the fork). No organization permissions. Its private key exists only on the API, never on the runner.
 
-**Runner host (cx23): three roles**
+**Execution plane: roles** (details, tests and the threat model: docs/execution-plane.md)
 
-| | `amp-runner` (Amp agent) | `dep-verifier` | sandbox containers | `dep-publisher` |
-| --- | --- | --- | --- | --- |
-| Runs | Amp CLI and whatever the agent runs | DEP verifier (Python), rootless Podman | repository code: the policy's checks; git export and clone | DEP publisher (Python), git |
-| Reads | its workspace, upstream (read-only key) | its own repositories, upstream (own read-only key); the agent workspace (group `amp-runner`: the user can read it directly, the verifier code only opens it through a read-only container mount) | only what is mounted: the run's workspace copy; for the export, the agent workspace (read-only) | `/srv/dep-verified` bundles |
-| Writes | its workspace | `/var/lib/dep-verifier`, `/srv/dep-verified` | the run's workspace copy, `/tmp` tmpfs | `/var/lib/dep-publisher/work` |
-| Credentials | runner Amp token | verifier token, upstream read-only key | none (a per-run password of the throwaway test database) | publisher token, fork write key |
-| Network | yes | API (HTTPS), GitHub (SSH) | none; a per-run internal network to the throwaway database; the default bridge only for the 3 network checks | API (HTTPS), GitHub (SSH) |
-| Cannot | push anywhere, read verifier or publisher state | read the fork key or publisher token, write the agent workspace | see host files, tokens, keys, the runtime socket; gain privileges | read the agent workspace, run repository code |
+| | `amp-runner` (Amp agent) | `dep-verifier` | `dep-sandbox` + containers | `dep-egress` | `dep-publisher` |
+| --- | --- | --- | --- | --- | --- |
+| Runs | Amp CLI and whatever the agent runs | DEP verifier (Python, git, Podman client) | rootless Podman API; every container (repository code) | allowlisting HTTPS proxy | DEP publisher (Python), git |
+| Reads | its workspace, upstream (RO key) | its own repositories, upstream (own RO key) | the agent workspace through a read-only bind mount (group `amp-workspace`); per run only that run's mounts | `/etc/dep-egress` | `/srv/dep-verified` bundles |
+| Writes | its workspace | `/srv/dep-sandbox/work`, `/srv/dep-verified` | its Podman storage (quota), run workspace, tmpfs | nothing | `/var/lib/dep-publisher/work` |
+| Credentials | runner Amp token | verifier token, upstream RO key | none (per-run DB password) | none | publisher token, fork write key |
+| Network | yes | API (HTTPS), GitHub (SSH), Podman socket | only the egress proxy port and DNS (nftables by UID) | allowlisted hosts, 443 | API (HTTPS), GitHub (SSH) |
 
-- ✅ The sandbox receives no SSH keys, GitHub tokens or App key, DEP tokens, Amp key, Redis or production database credentials, and no production variables: the runtime CLI is started with a minimal environment and the container environment is built from a fixed list (`SANDBOX_ENV`) plus the throwaway database URL. Tested against Docker with planted values in the verifier's environment and a planted key file on the host, by scanning the container's filesystem and environment.
-- ✅ Containers: UID 10001, `--cap-drop ALL` (CapEff 0), `no-new-privileges` (NoNewPrivs 1), read-only root, tmpfs `/tmp`, no runtime socket, `--ipc private`, memory and swap, CPU and PID limits, `--pull never`, labelled and removed after each command; leftovers are removed when the verifier starts. Tested: limits visible in `inspect`, PID and memory limits enforced, OOM and timeout detected, abort and cleanup.
-- ✅ Repository code never runs in the verifier or publisher processes. git runs only in repositories they created, with system and global config ignored, hooks and fsmonitor off, replace refs ignored, fsck on fetch, and strict `-z` diff parsing. Tested, including a hostile `.git/config` and hooks in the agent workspace that would create a marker file if git ran on it outside a sandbox.
-- 🔧 Rootless Podman under `dep-verifier` is required on cx23 (install-verifier.sh), so a container escape lands in an unprivileged user, not root. The tests use rootful Docker in the orb; rootless Podman, cgroup delegation (cpu, memory, pids) to `user@<uid>.service`, `--group-add keep-groups` for the export container and pasta networking are not verified on cx23.
-- ⚠️ Containers share the host kernel: a kernel exploit escapes any container. Docker or Podman isolation is not a VM boundary. The orb's Docker runs without seccomp or AppArmor profiles; Ubuntu's Podman applies its default seccomp profile, which is not verified here.
-- ⚠️ The three network checks (`uv sync --frozen`, `pnpm install --frozen-lockfile`, `pnpm build`) run repository-controlled code (build backends, lifecycle scripts, `next build`) with outbound network. They hold no secrets, but could reach the host's LAN, the Hetzner metadata service (169.254.169.254) or staging apps on cx23 unless the host firewall blocks it (runbook step 3). Exfiltrating repository source this way gives nothing the agent does not already have.
-- ⚠️ No disk quota for the sandbox workspace; a check can fill the disk until it times out.
-- ⚠️ The dep-verifier unit cannot set `NoNewPrivileges` (rootless Podman needs the setuid `newuidmap`/`newgidmap`). The publisher and runner units do.
+- ✅ Containers belong to `dep-sandbox`, a user with no credentials; the verifier starts them through dep-sandbox's Podman API socket (`/run/dep-sandbox/podman.sock`, `0660 dep-sandbox:dep-verifier`) and runs no runtime itself, so its unit sets `NoNewPrivileges`. Orb-tested with real rootless Podman 5.4.2: container processes run as subordinate UID 410000; a full Photonics verification passed (11/11) through the installed `dep-verifier.service`.
+- ✅ Network: the nftables table `inet dep_sandbox` lets dep-sandbox's sockets reach only the egress proxy port on loopback and the configured DNS resolvers; everything else (host services, pasta's host-loopback mapping `169.254.1.2`, LAN, metadata, the Control Plane, the internet directly, other containers) is dropped. The proxy accepts only `CONNECT` to allowlisted host names on 443 that resolve only to public addresses. Orb-tested: 32/32 negative and positive checks (`check-network.sh`); with the table removed, 7 of them fail, so the firewall, not container flags, provides the isolation. The verifier re-checks canary destinations from a container before every run's first network check and stops if one is reachable.
+- ✅ Containers: UID 10001 (mapped to a subordinate UID), `--cap-drop ALL` (CapEff and CapBnd 0), `no-new-privileges`, hardened seccomp profile (runtime default plus denial of namespaces, mounts, keyring, ptrace; `infrastructure/security/seccomp/`), read-only root, tmpfs `/tmp`, no runtime socket, `--ipc private`, memory = memory+swap, CPU and PID limits verified in the host cgroup, `--pull never`, removed after each command.
+- ✅ Disk: XFS project quotas on `/srv/dep-sandbox` (work and image storage); a container filling its workspace gets ENOSPC at the quota and the root filesystem is untouched (orb-tested on a loop-mounted XFS). The verifier refuses to run when the work directory has no quota.
+- ✅ The sandbox receives no SSH keys, tokens or production variables (Phase 2.3 tests, plus canary files in `check-sandbox.sh`). dep-sandbox cannot read `/etc/amp-runner/runner.env` (it is in `amp-workspace`, not `amp-runner`; check-host.sh found the earlier layout's exposure and now checks it).
+- 🔧 Everything above must be re-run on the target host with `check-host.sh`, `check-sandbox.sh` and `check-network.sh` (Ubuntu 24.04 differs from the orb's Debian 13: AppArmor, packaged Podman version, pasta version).
+- ⚠️ AppArmor: rootless Podman applies no AppArmor profile to containers (podman#15874). The orb kernel has no AppArmor at all, so nothing about it is verified. Accepting this as a residual risk, or adding a custom profile, is an open decision (docs/execution-plane.md, section 10).
+- ⚠️ Containers share the host kernel; a kernel exploit escapes any container. User namespaces, seccomp and no capabilities reduce the attack surface but are not a VM boundary.
+- ⚠️ The network checks can send data to the allowlisted package and font hosts. They hold no secrets.
+- ⚠️ `dep-verifier` can start containers as dep-sandbox with any bind mount dep-sandbox can read; a compromised verifier gains dep-sandbox's (minimal) rights, not more.
 
-**Runner host (cx23): the agent**
+**Execution plane: the agent**
 - ✅ Dedicated system user `amp-runner`; the install script refuses to continue if it is in `sudo`, `admin`, `wheel`, or `docker` groups or mentioned in sudoers (tested in an Ubuntu 24.04 container).
 - ✅ systemd sandboxing: `NoNewPrivileges`, empty capability set, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, writable only `/var/lib/amp-runner` and `/srv/amp-workspaces` (unit passes `systemd-analyze verify`).
-- ✅ Resource caps (`CPUQuota=150%`, `MemoryMax=2G`, `TasksMax=512`) protect the staging apps on the same host.
+- ✅ Resource caps (`CPUQuota=150%`, `MemoryMax=2G`, `TasksMax=512`) leave room for the verifier and sandboxes on the 4 vCPU / 8 GiB execution host (docs/execution-plane.md, Capacity).
 - ✅ Workspace directories are 0750, owned by `amp-runner`.
-- ⚠️ The agent can reach the network and anything `amp-runner` can read on the host (for example world-readable files). Do not put production secrets on cx23; keep staging app secrets out of world-readable paths.
+- ⚠️ The agent can reach the network and anything `amp-runner` can read on the host (for example world-readable files). Do not put production secrets or other workloads on the execution host.
 
 **Control plane (cx33)**
 - ✅ PostgreSQL and Redis are on a private Compose network with no published ports.
@@ -80,7 +81,8 @@ Status: ✅ implemented and tested · 🔧 implemented, needs deployment-time ac
 
 - **Prompt injection via repository content.** Amp reads Photonics code, which could contain instructions. Limits: the runner's OS permissions, no write credentials for the agent at all, protected paths checked by the verifier (before checks), the publisher (before the push) and the API (before the PR), sandboxed checks, and human review of every PR. DEP never merges or deploys.
 - **Malicious code in a commit.** Runs only inside sandbox containers (no secrets, limits, mostly no network). It can make its own checks pass, so passing checks prove the commit passed *these* checks, not that it is safe; human review stays required.
-- **Compromised verifier.** Could mark a bad commit as passed or write a forged bundle, but cannot push (no fork key) and does not decide protected paths downstream: the publisher and the API re-check them. It can read the agent's workspace.
+- **Compromised verifier.** Could mark a bad commit as passed or write a forged bundle, but cannot push (no fork key) and does not decide protected paths downstream: the publisher and the API re-check them. Through the Podman socket it can start containers as dep-sandbox, which can read the agent's workspace and reach only the egress proxy.
+- **Sandbox escape to dep-sandbox.** Lands in a user with no credentials whose network the host firewall limits to the egress proxy; it can read the agent workspace (group `amp-workspace`) and fill only its quota-limited storage. A kernel exploit beyond that reaches root.
 - **Compromised publisher.** Can push anything to the fork, not the upstream. PRs still require the API's checks, including protected paths on the GitHub diff and a passed verification of the exact commit.
 - **Compromised MCP token.** Gives the ability to queue tasks on Photonics, read task history, and cancel tasks. It does not expose Amp or GitHub credentials. Rotate `DEP_API_TOKEN` in Coolify.
 - **Compromised dispatcher.** Holds the Amp token; can start Amp threads on the allow-listed runner. Network-isolated from the internet-facing proxy except through the Compose network.

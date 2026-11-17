@@ -1,37 +1,55 @@
-# DEP verifier: tests task commits in rootless Podman sandboxes. Installed by install-verifier.sh.
+# DEP verifier: tests task commits in sandbox containers. Installed by install-verifier.sh.
+# It runs no container runtime itself: containers are started by dep-sandbox's rootless Podman, reached
+# only through its API socket /run/dep-sandbox/podman.sock (CONTAINER_HOST). So this unit needs no
+# user namespaces, no setuid helpers and no subordinate IDs, and can set NoNewPrivileges (unlike the
+# Phase 2.3 design, where the verifier ran Podman itself and needed newuidmap/newgidmap).
 [Unit]
 Description=DEP verifier (independent test verification)
-After=network-online.target user@@VUID@.service
+After=network-online.target user@@SUID@.service dep-sandbox-firewall.service
 Wants=network-online.target
+Requires=dep-sandbox-firewall.service
 
 [Service]
 Type=simple
 User=dep-verifier
 Group=dep-verifier
+SupplementaryGroups=dep-sandbox
 EnvironmentFile=/etc/dep-verifier/verifier.env
 Environment=HOME=/var/lib/dep-verifier
-Environment=XDG_RUNTIME_DIR=/run/user/@VUID@
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 WorkingDirectory=/var/lib/dep-verifier
 ExecStart=@DEP_CHECKOUT@/apps/api/.venv/bin/python -m dep_api.verifier
 Restart=on-failure
 RestartSec=15
 
-# Rootless Podman needs the setuid newuidmap/newgidmap helpers, so NoNewPrivileges cannot be set here;
-# the sandbox containers themselves run with no-new-privileges and no capabilities.
+NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/dep-verifier /srv/dep-verified /run/user/@VUID@
-ReadOnlyPaths=/srv/amp-workspaces
-InaccessiblePaths=-/var/lib/dep-publisher -/etc/dep-publisher -/etc/amp-runner -/var/lib/amp-runner
+PrivateDevices=true
+ReadWritePaths=/var/lib/dep-verifier /srv/dep-sandbox/work /srv/dep-verified
+ReadOnlyPaths=/run/dep-sandbox
+InaccessiblePaths=-/var/lib/dep-publisher -/etc/dep-publisher -/etc/amp-runner -/var/lib/amp-runner -/srv/amp-workspaces -/var/lib/dep-sandbox -/srv/dep-sandbox/storage
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
 LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
 UMask=0027
 
-# The sandbox containers live in dep-verifier's user manager and have their own limits
-# (DEP_VERIFIER_MEMORY_MB and friends); this caps the verifier process itself.
+# The sandbox containers live in dep-sandbox's user manager and have their own limits
+# (DEP_VERIFIER_MEMORY_MB and friends); this caps the verifier process and its git and podman clients.
 MemoryMax=512M
 TasksMax=256
 

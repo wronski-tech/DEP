@@ -114,15 +114,15 @@ Advisory or not covered:
 - The six agent rules (task types, AGENTS.md data rules, no deploy, no production database, no ingestion
   or external APIs, no auth changes) are instructions. The verifier checks the result's paths and tests,
   not intent: a change that passes the checks and avoids protected paths can still be wrong. Review PRs.
-- The agent itself still has network access and anything `amp-runner` can read on cx23.
-- The three network checks run repository-controlled code with outbound network (no secrets); the host
-  firewall must keep them away from private addresses and the metadata service (runbook 3.2).
+- The agent itself still has network access and anything `amp-runner` can read on the execution host.
+- The three network checks run repository-controlled code; they reach only the allowlisting egress proxy
+  (host firewall), which allows HTTPS to five package and font hosts. They hold no secrets.
 - No branch protection on `main`: GitHub rulesets for private repositories need GitHub Pro or a paid
   organization plan (the API returned 403). Human pushes to `main` stay unprotected.
 
-Tested with local repositories, Docker in an Amp orb and a mocked GitHub API. Not yet confirmed: rootless
-Podman, cgroup delegation and the nftables rules on cx23; cross-fork compare and PR creation against real
-GitHub for a private fork.
+Tested with local repositories, Docker and rootless Podman in an Amp orb and a mocked GitHub API. Not yet
+confirmed: the execution-plane controls on the real host (docs/execution-plane.md); cross-fork compare and
+PR creation against real GitHub for a private fork.
 
 ## Real run on Photonics (2026-11-17, Amp orb, Docker)
 
@@ -156,25 +156,23 @@ system is not yet accepting connections"): the database files live in tmpfs, whi
 container's memory, and PostgreSQL was restarted at the limit (peak 504 MiB). The default is now 1 GiB, with
 fsync off (the database is deleted after the run).
 
-### Resources on cx23
+### Second run: target layout (2026-11-17, Amp orb, rootless Podman)
 
-cx23: 2 vCPU, about 3.7 GiB RAM, shared with the staging apps and the Amp runner (`MemoryMax=2G`).
-Measured verification peak: 1.5 GiB (sandbox, `pnpm build`) plus 0.6 GiB (database, alive for the whole
-run) ≈ 2.2 GiB at the same time, plus the verifier process (unit `MemoryMax=512M`). The backend tests
-took 6 minutes on 1.5 CPUs of a 4-vCPU host.
+The same commit again, now through the installed `dep-verifier.service` (user dep-verifier, NoNewPrivileges),
+containers in dep-sandbox's rootless Podman 5.4.2 via its socket, the hardened seccomp profile, the
+nftables sandbox firewall, the egress proxy for the three network checks, and the work directory on an
+XFS project quota (docs/execution-plane.md). Result: **passed**, 11/11, about 7 minutes (pytest 327 s,
+`pnpm build` 46 s). A separate driver run of the same layout measured peaks from the host cgroups:
+`pnpm build` 1665 MiB, `pnpm install` 1402 MiB, mypy 543 MiB, pytest 284 MiB, database 646 MiB, work
+directory 1547 MiB. The proxy logged only `pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org`,
+`fonts.googleapis.com` and `fonts.gstatic.com`.
 
-**Verdict: cx23 is not sufficient** for the agent, the verifier and the staging apps together. The agent
-(up to 2 GiB) and a verification (about 2.2 GiB) alone exceed 3.7 GiB; with staging apps a run will hit
-OOM or heavy swapping. Options, in order of preference:
+### Resources
 
-1. A dedicated runner host for DEP with at least 4 vCPU and 8 GiB (for example a Hetzner CX33-class
-   server), no staging apps on it.
-2. Keep cx23 only if staging moves elsewhere and verifications run while the agent is idle (one
-   verification at a time is already the design); still tight.
-3. Reduce the peak: stop the database before the frontend checks, or lower `NODE_OPTIONS` for
-   `next build` (not done; would change Photonics' own commands).
-
-Not measured on cx23 itself; the numbers come from the orb.
+cx23 (2 vCPU, about 3.7 GiB, shared with staging) is **not sufficient**: the agent (up to 2 GiB) and a
+verification (about 2.3 GiB measured) exceed it. The target is a dedicated execution host with 4 vCPU and
+8 GiB, which fits one verification at a time with the agent active; the capacity model is in
+docs/execution-plane.md, section 13.
 
 ## Infrastructure prerequisites (manual, admin)
 
@@ -189,17 +187,13 @@ GitHub (no resource has been created):
       the fork's account (only the fork); note both installation IDs.
 - [ ] Optional: GitHub Pro (or an organization plan) to add a ruleset on `main` (runbook 1.1).
 
-Runner host (cx23 or the larger host recommended above):
+Execution host (dedicated, docs/execution-plane.md, section 4):
 
-- [ ] `sudo infrastructure/runner/install-runner.sh`, then after adding the key
-      `sudo infrastructure/runner/install-runner.sh --clone git@github-photonics-upstream:wronski-tech/photonics.git`
-      (there is no `--push-fork` any more; the runner never gets a write key).
-- [ ] `sudo infrastructure/verifier/install-verifier.sh --dep-checkout /opt/dep` (runbook 3.2): users
-      `dep-verifier` and `dep-publisher`, rootless Podman, the sandbox image, both services.
-- [ ] Check cgroup delegation (`cpu memory pids`) for dep-verifier and add the nftables egress rules.
-- [ ] Fill `/etc/dep-verifier/verifier.env` and `/etc/dep-publisher/publisher.env` (tokens, fork
-      repository and push URL).
-- [ ] Run one verification of a documentation-only commit and compare durations and memory with the table
+- [ ] Provision the server (4 vCPU / 8 GiB, Ubuntu 24.04) and a volume for `/srv/dep-sandbox`.
+- [ ] `setup-sandbox-fs.sh`, `install-runner.sh --clone …`, `install-verifier.sh --dep-checkout /opt/dep`.
+- [ ] Fill the env files (tokens, fork, Control Plane address in the canaries and the proxy deny list).
+- [ ] `check-host.sh`, `check-sandbox.sh`, `check-network.sh --control-plane …` all exit 0.
+- [ ] Run one verification of a documentation-only commit and compare durations and memory with the tables
       above.
 
 The checks no longer need a toolchain or a test database for `amp-runner`; they run in the sandbox image
@@ -242,8 +236,9 @@ Expected: status `succeeded`, outcome `no_changes`, no verification row, no bran
 
 - Fork, deploy keys, GitHub App installations and verifier/publisher tokens do not exist yet (admin
   actions above).
-- cx23 lacks the memory for agent, verifier and staging together (measured above); decide on the runner
-  host.
-- Rootless Podman, cgroup delegation and the nftables rules are unverified on the real host.
+- The dedicated execution host does not exist yet; cx23 is too small (measured above).
+- Rootless Podman, cgroup delegation, the firewall, seccomp profile and quotas are orb-tested only; the
+  three checks must pass on the real Ubuntu 24.04 host. AppArmor confinement of containers is not
+  available with rootless Podman (decision needed, docs/execution-plane.md, section 10).
 - Fork pushes and PRs are verified only against local git remotes and a mocked GitHub API.
 - No branch protection on `main` without a paid plan.

@@ -1,0 +1,13 @@
+# Socket-activated rootless Podman API of dep-sandbox (user service). Containers it starts live in
+# user@<dep-sandbox uid>.service, which must have the cpu, memory and pids controllers delegated
+# (check-host.sh checks it), so --memory, --cpus and --pids-limit take effect.
+[Unit]
+Description=Rootless Podman API for the DEP verifier
+Requires=dep-podman.socket
+After=dep-podman.socket
+
+[Service]
+Type=exec
+# --time=0: no idle exit, so containers are never orphaned by the API exiting mid-run.
+ExecStart=/usr/bin/podman system service --time=0
+Restart=on-failure

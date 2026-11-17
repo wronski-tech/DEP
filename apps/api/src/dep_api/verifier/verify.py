@@ -16,6 +16,7 @@
 
 import asyncio
 import logging
+import os
 import secrets
 import shutil
 import time
@@ -77,6 +78,30 @@ class InfraError(Exception):
     API requeues it after the heartbeat goes stale."""
 
 
+# Probes TCP destinations from inside a network container; prints "open host:port" for every one that
+# connects. Python when the image has it (the Photonics image), busybox nc otherwise (the test image).
+_PROBE = (
+    'for t in "$@"; do h="${t%:*}"; p="${t##*:}"; '
+    'if command -v python3 >/dev/null; then '
+    'python3 -c "import socket,sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 3)" "$h" "$p" '
+    '2>/dev/null && echo "open $t"; '
+    'else nc -z -w 3 "$h" "$p" 2>/dev/null && echo "open $t"; fi; done; true'
+)
+
+
+def check_disk(settings: VerifierSettings) -> None:
+    """Fail closed when the work directory is not capped by a quota or the filesystem is nearly full.
+    An XFS project quota with the inherit flag makes statvfs report the quota as the filesystem size."""
+    st = os.statvfs(settings.work_dir)
+    size_mb = st.f_blocks * st.f_frsize // 2**20
+    free_mb = st.f_bavail * st.f_frsize // 2**20
+    if settings.work_quota_max_mb and size_mb > settings.work_quota_max_mb:
+        raise InfraError(f"{settings.work_dir} reports {size_mb} MiB, more than the quota of "
+                         f"{settings.work_quota_max_mb} MiB: no disk quota is in effect")
+    if free_mb < settings.min_free_mb:
+        raise InfraError(f"only {free_mb} MiB free in {settings.work_dir}, need {settings.min_free_mb} MiB")
+
+
 @dataclass
 class Verifier:
     settings: VerifierSettings
@@ -89,7 +114,14 @@ class Verifier:
         root = s.work_dir / str(job.verification_id)
         if root.exists():
             await self._cleanup(root)
-        root.mkdir(mode=0o700, parents=True)
+        check_disk(s)
+        # Rootless Podman: the container user (UID 10001) maps to a subordinate UID of dep-sandbox that is in
+        # no host group, so it reaches the bind-mounted input/, workspace/ and export/ only through their
+        # "other" permission bits. The run directory is 0711 (traverse, not list); work_dir above it is
+        # 2750 dep-verifier:dep-sandbox, so no other host user gets that far. The trusted repository stays
+        # 0700 and is never mounted.
+        root.mkdir(mode=0o711, parents=True)
+        root.chmod(0o711)
         base: dict[str, str | None] = {"base_sha": None, "parent_sha": None}
         steps: list[StepReport] = []
         network: str | None = None
@@ -98,7 +130,7 @@ class Verifier:
             self._check_job(job, policy)
             env = git_env(root, ssh_command(s.ssh_key, s.known_hosts) if s.ssh_key and s.known_hosts else None)
             trusted = root / "trusted"
-            await init_repo(trusted, env)
+            await init_repo(trusted, env)  # creates it 0700
 
             bundle = await self._export(job, root, abort)
             if bundle is None:
@@ -118,13 +150,14 @@ class Verifier:
             if not await is_clean(trusted, env):
                 raise Blocked("the trusted checkout is not clean after checkout")
             task_bundle = root / "input" / "task.bundle"
-            task_bundle.parent.mkdir(mode=0o755)
+            task_bundle.parent.mkdir()
+            task_bundle.parent.chmod(0o755)
             await self._git(create_bundle(trusted, task_bundle, ["refs/dep/task"], env))
             task_bundle.chmod(0o644)
 
             workspace = root / "workspace"
             workspace.mkdir()
-            workspace.chmod(0o777)  # written by the sandbox user; the 0700 parent keeps other users out
+            workspace.chmod(0o777)  # written by the sandbox user; work_dir (2750) keeps other users out
             db_env: dict[str, str] = {}
             if s.db_image:
                 network = f"dep-v-{job.verification_id.hex[:12]}"
@@ -147,8 +180,12 @@ class Verifier:
 
             started = time.monotonic()
             failed = False
+            egress_checked = False
             for position, command in enumerate(policy.test_commands):
                 is_net = command in policy.network_test_commands
+                if is_net and not failed and not egress_checked:
+                    await self._check_egress(job, abort)
+                    egress_checked = True
                 if failed:
                     steps.append(StepReport(position=position, test_id=check_id(position, command), command=command,
                                             network=is_net, status="skipped"))
@@ -158,8 +195,8 @@ class Verifier:
                     image=s.sandbox_image, name_prefix=f"dep-v-{job.verification_id.hex[:8]}-{position + 1:02d}",
                     command=command, workdir=REPO,
                     mounts=[Mount(workspace, WORKSPACE, read_only=False)],
-                    network=("bridge" if is_net else (network or "none")),
-                    env={**SANDBOX_ENV, **({} if is_net else db_env)},
+                    network=(s.network_mode if is_net else (network or "none")),
+                    env={**SANDBOX_ENV, **(self._proxy_env() if is_net else db_env)},
                     user=s.sandbox_user, limits=s.limits(max(1.0, min(s.command_timeout_s, remaining))),
                     labels={"dep.verification": str(job.verification_id)},
                 ), abort)
@@ -167,6 +204,8 @@ class Verifier:
                     return None
                 steps.append(_step(position, command, is_net, result, secrets_to_hide=list(db_env.values())))
                 failed = steps[-1].status != "passed"
+                if failed and db and not is_net:
+                    steps[-1] = await self._with_db_log(steps[-1], db, list(db_env.values()))
 
             # Integrity after the run: the trusted repository was never mounted, check it anyway.
             if await resolve_commit(trusted, "HEAD", env) != job.commit_sha or not await is_clean(trusted, env):
@@ -222,6 +261,47 @@ class Verifier:
             raise Blocked("the exported bundle is larger than allowed")
         return bundle
 
+    def _proxy_env(self) -> dict[str, str]:
+        proxy = self.settings.egress_proxy
+        if not proxy:
+            return {}
+        return {"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy,
+                "NODE_USE_ENV_PROXY": "1"}
+
+    async def _check_egress(self, job: VerificationJob, abort: asyncio.Event) -> None:
+        """Before repository code gets network access, prove from a container on the same network that
+        the canary destinations (host services, metadata, private ranges, direct internet) are closed and
+        the egress proxy is open. A missing or broken host firewall stops the run instead of exposing
+        those destinations."""
+        s = self.settings
+        if not s.egress_canaries:
+            return
+        targets = list(s.egress_canaries)
+        proxy = s.egress_proxy.removeprefix("http://") if s.egress_proxy else None
+        result = await self.runtime.run(RunSpec(
+            image=s.sandbox_image, name_prefix=f"dep-v-{job.verification_id.hex[:8]}-egress",
+            command=f"sh -c '{_PROBE}' probe " + " ".join(targets + ([proxy] if proxy else [])),
+            network=s.network_mode, user=s.sandbox_user, limits=s.limits(60),
+            labels={"dep.verification": str(job.verification_id)},
+        ), abort)
+        if result.aborted:
+            return
+        opened = {line.removeprefix("open ").strip() for line in result.stdout.splitlines() if line.startswith("open ")}
+        reachable = sorted(opened & set(targets))
+        if reachable:
+            raise InfraError(f"egress firewall not effective, reachable from the sandbox: {', '.join(reachable)}")
+        if proxy and proxy not in opened:
+            raise InfraError(f"the egress proxy {proxy} is not reachable from the sandbox")
+
+    async def _with_db_log(self, step: StepReport, db: str, secrets_to_hide: list[str]) -> StepReport:
+        tail = await self.runtime.logs_tail(db)
+        if not tail:
+            return step
+        for value in secrets_to_hide:
+            tail = tail.replace(value, "[REDACTED]")
+        text = f"{step.stderr}\n[dep-verifier] last lines of the test database log:\n{redact(tail)[-8000:]}"
+        return step.model_copy(update={"stderr": text[-65536:]})
+
     async def _check_paths(self, repo: Path, base: str, commit: str, policy: ProjectPolicy,
                            env: dict[str, str]) -> None:
         changes = await self._git(changed_paths(repo, base, commit, env))
@@ -242,14 +322,20 @@ class Verifier:
         uid, gid = s.db_user.split(":")
         await self.runtime.start_service(
             name, s.db_image, network=network, alias="db", user=s.db_user, memory_mb=s.db_memory_mb, pids=256,
+            cpus=s.db_cpus, log_driver=s.db_log_driver, log_max_size=f"{s.db_log_max_mb}m",
             env={"POSTGRES_USER": "dep_test", "POSTGRES_PASSWORD": password, "POSTGRES_DB": s.db_name,
                  "PGDATA": "/var/lib/postgresql/data/pgdata"},
             # Data lives in tmpfs, which counts against the container's memory limit; durability is
             # irrelevant for a database that is deleted after the run.
-            tmpfs=[f"/var/lib/postgresql/data:rw,size={s.db_memory_mb // 2}m,uid={uid},gid={gid},mode=0700",
-                   f"/var/run/postgresql:rw,uid={uid},gid={gid},mode=0775", "/tmp:rw,size=64m"],
+            tmpfs=[self.runtime.tmpfs_owned("/var/lib/postgresql/data", uid, gid,
+                                            f"rw,size={s.db_memory_mb // 2}m,mode=0700"),
+                   self.runtime.tmpfs_owned("/var/run/postgresql", uid, gid, "rw,size=8m,mode=0775"),
+                   "/tmp:rw,size=64m"],
             command=["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off",
-                     "-c", "shared_buffers=64MB", "-c", "max_connections=50"],
+                     "-c", "shared_buffers=64MB", "-c", "max_connections=50",
+                     # Diagnostics without statements or parameters (which could contain test data).
+                     "-c", "log_min_messages=warning", "-c", "log_connections=off", "-c", "log_statement=none",
+                     "-c", "log_min_error_statement=panic"],
         )
         deadline = time.monotonic() + 120
         while True:

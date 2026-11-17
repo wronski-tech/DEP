@@ -55,7 +55,8 @@ def prune_verified(settings: VerifierSettings) -> None:
 
 async def main() -> None:
     settings = VerifierSettings()  # type: ignore[call-arg]
-    runtime = ContainerRuntime(settings.runtime)
+    runtime = ContainerRuntime(settings.runtime, container_host=settings.container_host,
+                               seccomp_profile=str(settings.seccomp_profile) if settings.seccomp_profile else None)
     verifier = Verifier(settings, runtime)
     client = InternalClient(settings.api_url, settings.token.get_secret_value(), settings.worker_id)
     await runtime.remove_leftovers()

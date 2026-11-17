@@ -151,7 +151,7 @@ def verifier(world: World, **overrides: Any) -> Verifier:
         upstream_url=str(world.upstream), agent_workspace=world.agent, work_dir=world.root / "work",
         verified_dir=world.root / "verified", runtime=RUNTIME, sandbox_image=IMAGE, db_image=DB_IMAGE,
         db_name="photonics_test", db_url_scheme="postgresql+psycopg", db_env_vars=["DATABASE_URL", "TEST_DATABASE_URL"],
-        memory_mb=512, cpus=1.0, command_timeout_s=60,
+        memory_mb=512, cpus=1.0, command_timeout_s=60, network_mode="bridge", db_log_driver="json-file",
     )
     values.update(overrides)
     return Verifier(VerifierSettings(**values), ContainerRuntime(RUNTIME))
@@ -356,3 +356,47 @@ async def test_publisher_configuration_cannot_point_at_the_upstream(world: World
     with pytest.raises(ValidationError, match="must point to fork_repository"):
         publisher(world, fork_push_url="git@github.com:wronski-tech/photonics.git")
     assert publisher(world, fork_push_url="git@github-photonics-fork:dep-bot/photonics.git")
+
+
+async def test_network_checks_stop_when_the_egress_firewall_is_missing(
+    db: Any, world: World, http: httpx.AsyncClient
+) -> None:
+    """Docker's bridge reaches the internet, which a canary stands for: the self-test must refuse to run
+    the network check and leave the run unreported (infrastructure error, retried after a fix)."""
+    net = "touch /workspace/ran-the-network-check"
+    task_id, vid, _ = await setup_task(db, world, {"docs/new.md": "x"}, ["true", net], network=[net])
+    v = verifier(world, egress_canaries=["1.1.1.1:443"])
+    job = await verifier_client(http).claim_verification()
+    assert job is not None
+    assert await run_one(v, verifier_client(http), job, heartbeat_s=1) is None
+    rec = await row(db, "SELECT status FROM task_verifications WHERE id = :id", id=vid)
+    assert rec.status == "running"  # not reported: the reaper requeues it
+    async with db.connect() as conn:
+        assert (await conn.execute(text("SELECT count(*) FROM task_verification_steps WHERE verification_id = :id"),
+                                   {"id": vid})).scalar() == 0
+    assert leftover_containers() == ""
+
+
+async def test_a_failing_check_reports_the_bounded_database_log(db: Any, world: World, http: httpx.AsyncClient) -> None:
+    """The test database's log tail is attached to the failing step, without the per-run password.
+    A malformed startup packet makes PostgreSQL log a warning without needing a client in the image."""
+    command = 'printf "GET / HTTP/1.0\\r\\n\\r\\n" | nc -w 2 db 5432; echo "$DATABASE_URL" > /dev/null; exit 1'
+    task_id, vid, _ = await setup_task(db, world, {"docs/new.md": "x"}, [command])
+    v = verifier(world)
+    job = await verifier_client(http).claim_verification()
+    assert job is not None
+    assert await run_one(v, verifier_client(http), job, heartbeat_s=1) == "failed"
+    step = await row(db, "SELECT stderr FROM task_verification_steps WHERE verification_id = :id", id=vid)
+    assert "last lines of the test database log" in step.stderr
+    assert "unsupported frontend protocol" in step.stderr or "invalid length of startup packet" in step.stderr
+    assert "dep_test:" not in step.stderr  # no connection string or password
+    assert leftover_containers() == ""
+
+
+async def test_runs_refuse_a_work_directory_without_a_quota(db: Any, world: World, http: httpx.AsyncClient) -> None:
+    task_id, vid, _ = await setup_task(db, world, {"docs/new.md": "x"}, ["true"])
+    v = verifier(world, work_quota_max_mb=1)  # the test filesystem is far larger than 1 MiB
+    job = await verifier_client(http).claim_verification()
+    assert job is not None
+    assert await run_one(v, verifier_client(http), job, heartbeat_s=1) is None
+    assert (await row(db, "SELECT status FROM task_verifications WHERE id = :id", id=vid)).status == "running"

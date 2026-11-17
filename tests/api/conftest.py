@@ -40,7 +40,6 @@ def settings() -> Settings:
         DATABASE_URL=DATABASE_URL,
         REDIS_URL=REDIS_URL,
         api_token=TOKEN,
-        cookieonce_repository="acme/cookieonce",
         queue_key="dep:test:queue",
     )  # type: ignore[call-arg]
 

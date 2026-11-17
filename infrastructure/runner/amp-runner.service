@@ -1,7 +1,7 @@
 # Amp Remote Runner for DEP on hetzner-cx23-helsinki.
 # Installed by infrastructure/runner/install-runner.sh to /etc/systemd/system/amp-runner.service.
 [Unit]
-Description=Amp Remote Runner for DEP (dep-cookieonce-cx23)
+Description=Amp Remote Runner for DEP (dep-photonics-cx23)
 Documentation=https://ampcode.com/docs/cli/runners
 After=network-online.target
 Wants=network-online.target
@@ -10,13 +10,15 @@ Wants=network-online.target
 Type=simple
 User=amp-runner
 Group=amp-runner
-WorkingDirectory=/srv/amp-workspaces/cookieonce
+WorkingDirectory=/srv/amp-workspaces/photonics
 # AMP_API_KEY: a dedicated, revocable Amp access token for this runner (not the dispatcher's).
 # The file is root:amp-runner 0640. Threads on the runner inherit this environment; see docs/security.md.
+# It also holds DATABASE_URL and TEST_DATABASE_URL for the isolated Photonics test database, and nothing else
+# (no production credentials, no OPENAI_API_KEY / EODHD_API_TOKEN / EPO_OPS_* / OPENALEX_API_KEY).
 EnvironmentFile=/etc/amp-runner/runner.env
 Environment=HOME=/var/lib/amp-runner
 Environment=PATH=/var/lib/amp-runner/.local/bin:/var/lib/amp-runner/.amp/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/var/lib/amp-runner/.local/bin/amp --no-tui --runner-id dep-cookieonce-cx23 --dir /srv/amp-workspaces/cookieonce --no-serve-cwd
+ExecStart=/var/lib/amp-runner/.local/bin/amp --no-tui --runner-id dep-photonics-cx23 --dir /srv/amp-workspaces/photonics --no-serve-cwd
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=60

@@ -39,6 +39,7 @@ describe('queue processing and result persistence', () => {
 			{ executor: 'runner', runnerId: RUNNER_ID, runnerDir: RUNNER_DIR, mode: 'high', noArchive: true, continue: undefined },
 		)
 		const prompt = amp.calls[0]!.prompt as string
+		assert.match(prompt, /## Project rules\n\n- None beyond the rules above\./)
 		assert.match(prompt, new RegExp(`git checkout -B ${branch} origin/main`))
 		assert.match(prompt, new RegExp(`git push -u origin ${branch}`))
 		assert.match(prompt, /run `npm test`/)
@@ -61,6 +62,29 @@ describe('queue processing and result persistence', () => {
 		const roles = (await pool.query('SELECT role FROM agent_messages WHERE task_id = $1 ORDER BY created_at', [id])).rows.map((r: any) => r.role)
 		assert.deepEqual(roles, ['user', 'assistant'])
 		assert.deepEqual(await eventTypes(pool, id), ['task.claimed', 'amp.started', 'amp.tool_use', 'amp.thread_verified', 'task.succeeded'])
+	})
+
+	test('puts the project checks, rules and protected paths into the task and follow-up prompts', async () => {
+		await pool.query(
+			`UPDATE projects SET test_commands = ARRAY['cd backend && uv run pytest', 'cd frontend && pnpm lint'],
+				protected_paths = ARRAY['docker-compose.prod.yml', '.github/workflows/'], agent_rules = ARRAY['Follow AGENTS.md.']`,
+		)
+		const id = await insertTask(pool, projectId)
+		const amp = new FakeAmp(async function* () {
+			yield system()
+			yield success(pushed(`dep/task-${id}`))
+		})
+		await dispatcher(pool, amp).runOnce()
+		const follow = await insertTask(pool, projectId, { kind: 'continue', parent_task_id: id, agent_thread_id: (await task(pool, id)).agent_thread_id, prompt: 'Rename foo.' })
+		await dispatcher(pool, amp).runOnce()
+		assert.equal((await task(pool, follow)).status, 'succeeded')
+		for (const call of amp.calls) {
+			const prompt = call.prompt as string
+			assert.match(prompt, /1\. `cd backend && uv run pytest`\n {3}2\. `cd frontend && pnpm lint`/)
+			assert.match(prompt, /- Follow AGENTS\.md\./)
+			assert.match(prompt, /protected paths .*`docker-compose\.prod\.yml`, `\.github\/workflows\/`/)
+			assert.doesNotMatch(prompt, /npm test/)
+		}
 	})
 
 	test('a Redis push wakes the running loop', async () => {
@@ -195,7 +219,8 @@ describe('thread continuation', () => {
 		assert.equal(opts.runnerDir, undefined, 'a continued thread keeps its directory')
 		assert.equal(opts.title, undefined)
 		assert.match(amp.calls[0]!.prompt as string, /Rename foo to bar\./)
-		assert.match(amp.calls[0]!.prompt as string, new RegExp(`git checkout dep/task-${root}`))
+		// Local branch first: with a fork as push target, origin (upstream) never has the task branch.
+		assert.match(amp.calls[0]!.prompt as string, new RegExp(`If the local branch \`dep/task-${root}\` exists, check it out`))
 		const row = await task(pool, follow)
 		assert.equal(row.status, 'succeeded')
 		assert.equal(row.branch, `dep/task-${root}`)

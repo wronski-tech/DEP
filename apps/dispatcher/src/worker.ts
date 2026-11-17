@@ -35,6 +35,9 @@ interface ProjectRow {
 	runner_id: string
 	runner_dir: string
 	test_command: string | null
+	test_commands: string[]
+	protected_paths: string[]
+	agent_rules: string[]
 	allowed_modes: string[]
 	enabled: boolean
 }
@@ -235,9 +238,8 @@ export class Dispatcher {
 			repository: `${project.repo_owner}/${project.repo_name}`,
 			default_branch: project.default_branch,
 			branch,
-			test_instruction: project.test_command
-				? `run \`${project.test_command}\``
-				: "find and run the project's test suite (check package.json, Makefile, pyproject.toml, or the README)",
+			test_instruction: testInstruction(project),
+			project_rules: projectRules(project),
 		}
 		const prompt =
 			task.kind === 'start'
@@ -531,6 +533,27 @@ export function checkPolicy(config: Config, project: ProjectRow, task: TaskRow):
 	if (!policy.allowedModes.includes(task.mode) || !project.allowed_modes.includes(task.mode)) return `mode ${task.mode} is not allowed`
 	if (task.prompt.length > policy.maxPromptChars) return `prompt exceeds ${policy.maxPromptChars} characters`
 	return null
+}
+
+export function testInstruction(project: Pick<ProjectRow, 'test_command' | 'test_commands'>): string {
+	if (project.test_commands.length > 0) {
+		const steps = project.test_commands.map((c, i) => `   ${i + 1}. \`${c}\``).join('\n')
+		return `run each of these checks from the repository root, in order, and report the result of each (stop at the first failure you cannot fix):\n${steps}`
+	}
+	if (project.test_command) return `run \`${project.test_command}\``
+	return "find and run the project's test suite (check package.json, Makefile, pyproject.toml, or the README)"
+}
+
+/** Advisory rules for the prompt. Protected paths are also enforced when DEP opens a pull request. */
+export function projectRules(project: Pick<ProjectRow, 'protected_paths' | 'agent_rules'>): string {
+	const lines = project.agent_rules.map((rule) => `- ${rule}`)
+	if (project.protected_paths.length > 0) {
+		lines.push(
+			`- Do not modify these protected paths (a trailing / means the whole directory): ${project.protected_paths.map((p) => `\`${p}\``).join(', ')}. ` +
+				'If the task cannot be done without changing one, stop and report the outcome blocked. DEP refuses to open a pull request for a branch that changes them.',
+		)
+	}
+	return lines.length > 0 ? lines.join('\n') : '- None beyond the rules above.'
 }
 
 /** A requested pull request is skipped when the task did not succeed; the reason is in `error`. */

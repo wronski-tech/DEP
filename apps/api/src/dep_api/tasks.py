@@ -32,8 +32,8 @@ class TaskService:
         async with self.engine.connect() as conn:
             rows = await conn.execute(
                 text(
-                    "SELECT slug, name, repo_owner, repo_name, default_branch, allowed_modes "
-                    "FROM projects WHERE enabled ORDER BY slug"
+                    "SELECT slug, name, repo_owner, repo_name, default_branch, allowed_modes, test_commands, "
+                    "  protected_paths FROM projects WHERE enabled ORDER BY slug"
                 )
             )
             return [
@@ -43,6 +43,8 @@ class TaskService:
                     "repository": f"{r.repo_owner}/{r.repo_name}",
                     "default_branch": r.default_branch,
                     "allowed_modes": list(r.allowed_modes),
+                    "test_commands": list(r.test_commands),
+                    "protected_paths": list(r.protected_paths),
                 }
                 for r in rows
             ]

@@ -12,8 +12,8 @@ ChatGPT ──MCP (Streamable HTTP, Bearer)──▶ api (FastAPI + MCP SDK) ─
                                                                               (@ampcode/sdk)
                                                                                    │ executor: "runner"
                                                                                    ▼
-                                               Amp runner dep-cookieonce-cx23 (systemd, non-root)
-                                               /srv/amp-workspaces/cookieonce ──git push dep/task-*──▶ GitHub
+                                               Amp runner dep-photonics-cx23 (systemd, non-root)
+                                               /srv/amp-workspaces/photonics ──git push dep/task-*──▶ fork on GitHub
 ```
 
 More detail: [docs/architecture.md](docs/architecture.md) · deployment: [docs/runbook.md](docs/runbook.md) ·
@@ -25,7 +25,7 @@ security: [docs/security.md](docs/security.md) · test evidence and limitations:
 | --- | --- |
 | `apps/api/` | Python 3.13 FastAPI app: `/healthz`, `/readyz`, MCP at `/mcp`, bearer auth, PR worker |
 | `apps/dispatcher/` | TypeScript worker on `@ampcode/sdk`: claims tasks, runs Amp on the runner, persists results |
-| `database/migrations/`, `database/seeds/` | SQL schema and the CookieOnce seed |
+| `database/migrations/`, `database/seeds/` | SQL schema and the Photonics pilot seed (docs/pilot-photonics.md) |
 | `config/execution-policy.json` | Platform guard rails the dispatcher enforces (allowed runners, modes, limits) |
 | `prompts/` | Task, follow-up, and stop prompts sent to Amp |
 | `infrastructure/docker/` | Compose deployment, dev Compose, Dockerfiles |

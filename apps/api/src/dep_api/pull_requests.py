@@ -6,6 +6,7 @@ the reported commit, and differs from the default branch, then opens (or finds) 
 """
 
 import asyncio
+import fnmatch
 import json
 import logging
 from typing import Any
@@ -18,6 +19,8 @@ from dep_api.github import GitHubApp, GitHubError
 log = logging.getLogger("dep.pull_requests")
 
 MAX_TRANSIENT_ATTEMPTS = 5
+# GitHub's compare API returns at most this many files.
+COMPARE_FILE_LIMIT = 300
 
 
 async def process_next(engine: AsyncEngine, github: GitHubApp) -> bool:
@@ -39,7 +42,7 @@ async def process_next(engine: AsyncEngine, github: GitHubApp) -> bool:
         project = (
             await conn.execute(
                 text(
-                    "SELECT p.repo_owner, p.repo_name, p.default_branch, th.amp_thread_id, "
+                    "SELECT p.repo_owner, p.repo_name, p.default_branch, p.protected_paths, th.amp_thread_id, "
                     "  COALESCE(root.title, t.title) AS root_title "
                     "FROM tasks t JOIN projects p ON p.id = t.project_id "
                     "LEFT JOIN agent_threads th ON th.id = t.agent_thread_id "
@@ -83,6 +86,14 @@ async def _open_pull_request(github: GitHubApp, task: Any, project: Any, result:
     if diff["ahead_by"] == 0 or diff["files_changed"] == 0:
         raise GitHubError("branch has no changes against the default branch; not opening an empty PR",
                           transient=False)
+    if project.protected_paths:
+        if diff["files_changed"] >= COMPARE_FILE_LIMIT:
+            raise GitHubError(f"GitHub lists at most {COMPARE_FILE_LIMIT} changed files; cannot check protected "
+                              "paths, not opening a PR", transient=False)
+        hits = protected_matches(diff["paths"], project.protected_paths)
+        if hits:
+            raise GitHubError(f"branch changes protected paths: {', '.join(hits)}; not opening a PR",
+                              transient=False)
 
     existing = await github.find_open_pull_request(owner, repo, task.branch)
     if existing:
@@ -91,6 +102,18 @@ async def _open_pull_request(github: GitHubApp, task: Any, project: Any, result:
         owner, repo, head=task.branch, base=base, title=f"[DEP] {project.root_title}"[:250],
         body=_body(task, project, result),
     )
+
+
+def protected_matches(paths: list[str], patterns: list[str]) -> list[str]:
+    """Paths that match a protected pattern: "dir/" covers the directory, anything else is a glob
+    on the full path (fnmatch, so "*" also crosses "/", which errs on the protective side)."""
+    hits = []
+    for path in paths:
+        for pattern in patterns:
+            if path.startswith(pattern) if pattern.endswith("/") else fnmatch.fnmatchcase(path, pattern):
+                hits.append(path)
+                break
+    return sorted(set(hits))
 
 
 def _body(task: Any, project: Any, result: dict[str, Any]) -> str:

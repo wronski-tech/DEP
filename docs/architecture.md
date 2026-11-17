@@ -20,9 +20,9 @@
                                                                      │ Amp service (ampcode.com)
                          ┌──────────── hetzner-cx23-helsinki (execution plane) ─────────────┐
                          │ systemd amp-runner.service (user amp-runner, no sudo, no docker)  │
-                         │ amp --no-tui --runner-id dep-cookieonce-cx23                      │
-                         │     --dir /srv/amp-workspaces/cookieonce                          │
-                         │ git clone of CookieOnce, deploy key (write), pre-push guard hook  │──push dep/task-*──▶ GitHub
+                         │ amp --no-tui --runner-id dep-photonics-cx23                       │
+                         │     --dir /srv/amp-workspaces/photonics                           │
+                         │ clone of Photonics (read-only key), fork key (write), pre-push    │──push dep/task-*──▶ fork
                          └───────────────────────────────────────────────────────────────────┘
 ```
 

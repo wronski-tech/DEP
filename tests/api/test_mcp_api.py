@@ -12,7 +12,7 @@ from conftest import REDIS_URL, ToolFailed, call, mcp_client
 pytestmark = pytest.mark.anyio
 
 START = {
-    "project": "cookieonce",
+    "project": "photonics",
     "title": "Add a footer",
     "prompt": "Add a footer with the copyright year to the landing page.",
 }
@@ -52,13 +52,43 @@ async def test_tool_discovery(server: str) -> None:
     assert "shell" not in " ".join(tools).lower()
 
 
-async def test_list_projects_returns_seeded_cookieonce(server: str, db: object) -> None:
+async def test_photonics_is_the_only_active_project(server: str, db: object) -> None:
     async with mcp_client(server) as client:
         projects = (await call(client, "list_projects"))["projects"]
-    assert projects == [{
-        "project": "cookieonce", "name": "CookieOnce", "repository": "acme/cookieonce",
-        "default_branch": "main", "allowed_modes": ["low", "medium", "high"],
-    }]
+        with pytest.raises(ToolFailed, match="unknown or disabled project: cookieonce"):
+            await call(client, "start_amp_task", {**START, "project": "cookieonce"})
+    assert [p["project"] for p in projects] == ["photonics"]
+    (photonics,) = projects
+    assert photonics["repository"] == "wronski-tech/photonics"
+    assert photonics["default_branch"] == "main"
+    assert photonics["allowed_modes"] == ["low", "medium", "high"]
+    assert photonics["protected_paths"] == [
+        "docker-compose.prod.yml", "scripts/deploy.sh", "scripts/backup.sh", "scripts/restore.sh",
+        ".github/workflows/", "frontend/src/proxy.ts", "backend/app/seed/data/*.json",
+    ]
+    assert photonics["test_commands"][0] == "cd backend && uv sync --frozen"
+    assert photonics["test_commands"][-1] == "cd frontend && pnpm build"
+
+
+async def test_photonics_runner_and_workspace(db: object) -> None:
+    async with db.connect() as conn:  # type: ignore[attr-defined]
+        row = (await conn.execute(text(
+            "SELECT runner_id, runner_dir, enabled, test_command FROM projects WHERE slug = 'photonics'"))).one()
+    assert tuple(row) == ("dep-photonics-cx23", "/srv/amp-workspaces/photonics", True, None)
+
+
+async def test_photonics_checks_need_no_production_secrets(db: object) -> None:
+    async with db.connect() as conn:  # type: ignore[attr-defined]
+        commands = (await conn.execute(text(
+            "SELECT test_commands FROM projects WHERE slug = 'photonics'"))).scalar_one()
+    secrets = ["OPENAI_API_KEY", "EODHD_API_TOKEN", "EPO_OPS", "OPENALEX_API_KEY", "POSTGRES_PASSWORD",
+               "SEC_USER_AGENT", "AUTH_ALLOWED_LOGINS"]
+    joined = " ".join(commands)
+    assert not [s for s in secrets if s in joined]
+    # No variable expansion and no production entry points: the only environment the checks set is
+    # COVERAGE_CORE; the database URLs come from the runner's test environment.
+    assert "$" not in joined
+    assert not [c for c in commands if "docker compose" in c or "app.cli" in c or "prod" in c]
 
 
 async def test_start_task_persists_and_enqueues(server: str, db: object, settings: object) -> None:
@@ -134,7 +164,7 @@ async def _thread(db: object, verified: bool) -> tuple[str, str]:
         th = (await conn.execute(text(
             "INSERT INTO agent_threads (project_id, amp_thread_id, runner_id, runner_dir, verified_at) "
             "SELECT id, :tid, runner_id, runner_dir, CASE WHEN :v THEN now() END FROM projects "
-            "WHERE slug = 'cookieonce' RETURNING id"), {"tid": thread_id, "v": verified})).scalar()
+            "WHERE slug = 'photonics' RETURNING id"), {"tid": thread_id, "v": verified})).scalar()
         task = (await conn.execute(text(
             "INSERT INTO tasks (project_id, kind, agent_thread_id, title, prompt, mode, idempotency_key, status, "
             "  branch, commit_sha, result) "

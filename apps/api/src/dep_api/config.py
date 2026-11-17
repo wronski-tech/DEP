@@ -27,12 +27,12 @@ class Settings(BaseSettings):
     migrations_dir: Path = REPO_ROOT / "database" / "migrations"
     seeds_dir: Path = REPO_ROOT / "database" / "seeds"
 
-    # CookieOnce seed values. The repository stays a placeholder until configured.
-    cookieonce_repository: str = "OWNER/COOKIEONCE"
-    cookieonce_default_branch: str = "main"
-    cookieonce_runner_id: str = "dep-cookieonce-cx23"
-    cookieonce_runner_dir: str = "/srv/amp-workspaces/cookieonce"
-    cookieonce_test_command: str | None = None
+    # Photonics Intelligence seed values (database/seeds/0001_photonics.sql). The upstream repository;
+    # the runner pushes task branches to a fork, never here (docs/pilot-photonics.md).
+    photonics_repository: str = "wronski-tech/photonics"
+    photonics_default_branch: str = "main"
+    photonics_runner_id: str = "dep-photonics-cx23"
+    photonics_runner_dir: str = "/srv/amp-workspaces/photonics"
 
     # GitHub App used by the API to verify pushed branches and open pull requests.
     github_app_id: str | None = None
@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     pr_poll_seconds: float = 10.0
 
     @field_validator(
-        "github_app_id", "github_app_installation_id", "github_app_private_key", "cookieonce_test_command", mode="before"
+        "github_app_id", "github_app_installation_id", "github_app_private_key", mode="before"
     )
     @classmethod
     def _empty_is_unset(cls, value: object, info: ValidationInfo) -> object:
@@ -54,7 +54,7 @@ class Settings(BaseSettings):
             return value.replace("\\n", "\n")
         return value
 
-    @field_validator("cookieonce_repository")
+    @field_validator("photonics_repository")
     @classmethod
     def _repository_format(cls, value: str) -> str:
         owner, sep, name = value.partition("/")

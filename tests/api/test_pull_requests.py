@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import text
 
 from dep_api.github import GitHubApp
-from dep_api.pull_requests import process_next
+from dep_api.pull_requests import process_next, protected_matches
 
 pytestmark = pytest.mark.anyio
 
@@ -25,11 +25,12 @@ PEM = KEY.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.
 
 
 class FakeGitHub:
-    """Records requests and answers like the GitHub REST API for acme/cookieonce."""
+    """Records requests and answers like the GitHub REST API for wronski-tech/photonics."""
 
     def __init__(self, *, head: str | None = SHA, ahead_by: int = 2, open_pr: str | None = None,
-                 fail_with: int | None = None) -> None:
+                 fail_with: int | None = None, files: list[dict[str, str]] | None = None) -> None:
         self.head, self.ahead_by, self.open_pr, self.fail_with = head, ahead_by, open_pr, fail_with
+        self.files = files if files is not None else [{"filename": "backend/app/services/valuation/engine.py"}]
         self.requests: list[httpx.Request] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -43,17 +44,17 @@ class FakeGitHub:
         assert request.headers["authorization"] == "Bearer ghs_installation"
         if self.fail_with:
             return httpx.Response(self.fail_with, json={"message": "boom"})
-        if path.startswith("/repos/acme/cookieonce/branches/"):
+        if path.startswith("/repos/wronski-tech/photonics/branches/"):
             if self.head is None:
                 return httpx.Response(404, json={"message": "Branch not found"})
             return httpx.Response(200, json={"commit": {"sha": self.head}})
-        if path.startswith("/repos/acme/cookieonce/compare/"):
-            files = [{"filename": "a.txt"}] if self.ahead_by else []
+        if path.startswith("/repos/wronski-tech/photonics/compare/"):
+            files = self.files if self.ahead_by else []
             return httpx.Response(200, json={"ahead_by": self.ahead_by, "files": files})
-        if path == "/repos/acme/cookieonce/pulls" and request.method == "GET":
+        if path == "/repos/wronski-tech/photonics/pulls" and request.method == "GET":
             return httpx.Response(200, json=[{"html_url": self.open_pr}] if self.open_pr else [])
-        if path == "/repos/acme/cookieonce/pulls" and request.method == "POST":
-            return httpx.Response(201, json={"html_url": "https://github.com/acme/cookieonce/pull/7"})
+        if path == "/repos/wronski-tech/photonics/pulls" and request.method == "POST":
+            return httpx.Response(201, json={"html_url": "https://github.com/wronski-tech/photonics/pull/7"})
         raise AssertionError(f"unexpected request {request.method} {path}")
 
     def app(self) -> GitHubApp:
@@ -73,7 +74,7 @@ async def _pending_task(db: Any, *, branch_for_self: bool = True) -> str:
             "INSERT INTO tasks (id, project_id, kind, title, prompt, mode, idempotency_key, status, branch, "
             "  commit_sha, pr_status, create_pull_request, result) "
             "SELECT :id, id, 'start', 'Add a footer', 'p', 'low', :id, 'succeeded', :branch, :sha, 'pending', true, "
-            "  :result FROM projects WHERE slug = 'cookieonce'"),
+            "  :result FROM projects WHERE slug = 'photonics'"),
             {"id": task_id, "branch": branch, "sha": SHA,
              "result": json.dumps({"summary": "Adds a footer.", "tests": {"command": "npm test", "passed": True,
                                                                           "summary": "12 passed"}})})
@@ -91,7 +92,7 @@ async def test_creates_pull_request_after_verifying_branch(db: Any) -> None:
     task_id = await _pending_task(db)
     assert await process_next(db, gh.app()) is True
     row = await _task(db, task_id)
-    assert (row.pr_status, row.pr_url) == ("created", "https://github.com/acme/cookieonce/pull/7")
+    assert (row.pr_status, row.pr_url) == ("created", "https://github.com/wronski-tech/photonics/pull/7")
     (post,) = gh.calls("POST")
     body = json.loads(post.content)
     assert body["head"] == f"dep/task-{task_id}" and body["base"] == "main"
@@ -102,11 +103,11 @@ async def test_creates_pull_request_after_verifying_branch(db: Any) -> None:
 
 
 async def test_reuses_existing_open_pull_request(db: Any) -> None:
-    gh = FakeGitHub(open_pr="https://github.com/acme/cookieonce/pull/3")
+    gh = FakeGitHub(open_pr="https://github.com/wronski-tech/photonics/pull/3")
     task_id = await _pending_task(db)
     await process_next(db, gh.app())
     row = await _task(db, task_id)
-    assert row.pr_url == "https://github.com/acme/cookieonce/pull/3"
+    assert row.pr_url == "https://github.com/wronski-tech/photonics/pull/3"
     assert gh.calls("POST") == []
 
 
@@ -138,3 +139,43 @@ async def test_transient_github_error_is_retried(db: Any) -> None:
     assert row.pr_status == "pending" and row.result["pr_attempts"] == 1
     await process_next(db, FakeGitHub().app())
     assert (await _task(db, task_id)).pr_status == "created"
+
+
+@pytest.mark.parametrize(
+    ("files", "blocked"),
+    [
+        ([{"filename": "docker-compose.prod.yml"}], ["docker-compose.prod.yml"]),
+        ([{"filename": ".github/workflows/ci.yml"}], [".github/workflows/ci.yml"]),
+        ([{"filename": "backend/app/seed/data/watchlist.json"}], ["backend/app/seed/data/watchlist.json"]),
+        ([{"filename": "frontend/src/proxy.ts"}, {"filename": "docs/api.md"}], ["frontend/src/proxy.ts"]),
+        # Renaming a protected file away is a change to the protected path.
+        ([{"filename": "scripts/old-deploy.sh", "previous_filename": "scripts/deploy.sh", "status": "renamed"}],
+         ["scripts/deploy.sh"]),
+        ([{"filename": f"docs/f{i}.md"} for i in range(300)], None),  # too many files to check
+    ],
+)
+async def test_refuses_pull_request_that_changes_protected_paths(
+    db: Any, files: list[dict[str, str]], blocked: list[str] | None
+) -> None:
+    gh = FakeGitHub(files=files)
+    task_id = await _pending_task(db)
+    await process_next(db, gh.app())
+    row = await _task(db, task_id)
+    assert row.pr_status == "failed" and row.pr_url is None
+    if blocked is None:
+        assert "cannot check protected paths" in row.result["pr_note"]
+    else:
+        assert row.result["pr_note"].startswith(f"branch changes protected paths: {', '.join(blocked)}")
+    assert gh.calls("POST") == []
+
+
+def test_protected_path_patterns() -> None:
+    patterns = [".github/workflows/", "backend/app/seed/data/*.json", "scripts/deploy.sh"]
+    paths = [
+        ".github/workflows/ci.yml", ".github/dependabot.yml", "backend/app/seed/data/watchlist.json",
+        "backend/app/seed/data/README.md", "backend/app/seed/loader.py", "scripts/deploy.sh",
+        "scripts/deploy.sh.bak", "docs/scripts/deploy.sh",
+    ]
+    assert protected_matches(paths, patterns) == [
+        ".github/workflows/ci.yml", "backend/app/seed/data/watchlist.json", "scripts/deploy.sh",
+    ]

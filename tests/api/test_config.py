@@ -18,7 +18,7 @@ def test_rejects_partial_github_config_short_token_and_bad_repository() -> None:
     with pytest.raises(ValidationError, match="api_token"):
         Settings(**{**BASE, "api_token": "short"})  # type: ignore[arg-type]
     with pytest.raises(ValidationError, match="OWNER/REPO"):
-        Settings(**BASE, cookieonce_repository="cookieonce")  # type: ignore[arg-type]
+        Settings(**BASE, photonics_repository="photonics")  # type: ignore[arg-type]
 
 
 def test_secrets_do_not_appear_in_repr() -> None:

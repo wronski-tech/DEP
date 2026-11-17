@@ -5,7 +5,9 @@ Skipped unless DEP_IT_MCP_URL is set. These start real Amp threads (billed usage
   DEP_IT_MCP_URL     e.g. https://dep.lab.wronski.tech/mcp or http://127.0.0.1:8765/mcp
   DEP_IT_TOKEN       bearer token of that API
   DEP_IT_GIT_REMOTE  git URL or path of the project's origin, to verify pushed branches with ls-remote
-  DEP_IT_PROJECT     project slug (default cookieonce)
+  DEP_IT_PROJECT     project slug (required). The prompts below target the small Node fixture repository
+                     described in docs/status.md, not Photonics; see docs/pilot-photonics.md for the
+                     Photonics acceptance tasks.
   DEP_IT_MODE        Amp mode (default low)
   DEP_IT_CREATE_PR   "true" to also require a GitHub pull request (needs the GitHub App configured)
 
@@ -28,12 +30,13 @@ from mcp.client.streamable_http import streamable_http_client
 URL = os.environ.get("DEP_IT_MCP_URL")
 TOKEN = os.environ.get("DEP_IT_TOKEN", "")
 REMOTE = os.environ.get("DEP_IT_GIT_REMOTE")
-PROJECT = os.environ.get("DEP_IT_PROJECT", "cookieonce")
+PROJECT = os.environ.get("DEP_IT_PROJECT", "")
 MODE = os.environ.get("DEP_IT_MODE", "low")
 CREATE_PR = os.environ.get("DEP_IT_CREATE_PR") == "true"
 RUN = uuid.uuid4().hex[:8]
 
-pytestmark = [pytest.mark.anyio, pytest.mark.skipif(not URL, reason="DEP_IT_MCP_URL not set")]
+pytestmark = [pytest.mark.anyio,
+              pytest.mark.skipif(not URL or not PROJECT, reason="DEP_IT_MCP_URL and DEP_IT_PROJECT not set")]
 state: dict[str, Any] = {}
 
 

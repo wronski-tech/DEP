@@ -1,8 +1,8 @@
 {
   "allowedRunners": [
     {
-      "runnerId": "dep-cookieonce-cx23",
-      "runnerDirs": ["/srv/amp-workspaces/cookieonce"]
+      "runnerId": "dep-photonics-cx23",
+      "runnerDirs": ["/srv/amp-workspaces/photonics"]
     }
   ],
   "allowedModes": ["low", "medium", "high", "ultra"],

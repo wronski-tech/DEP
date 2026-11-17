@@ -1,7 +1,7 @@
 // Shared fixtures for dispatcher tests: a dedicated PostgreSQL database with the real migration,
 // and a scripted fake of the Amp SDK. Requires docker-compose.dev.yml (or DEP_TEST_* URLs).
 
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import type { ExecuteOptions, StreamMessage } from '@ampcode/sdk' // type-only: erased at runtime
 import type { AmpClient } from '../../apps/dispatcher/src/amp.ts'
@@ -31,7 +31,10 @@ export async function createDatabase(): Promise<any> {
 	await admin.query(`CREATE DATABASE ${TEST_DB}`)
 	await admin.end()
 	const pool = new pg.Pool({ connectionString: TEST_DATABASE_URL, max: 8 })
-	await pool.query(readFileSync(new URL('database/migrations/0001_initial.sql', root), 'utf8'))
+	const migrations = new URL('database/migrations/', root)
+	for (const file of readdirSync(migrations).filter((f) => f.endsWith('.sql')).sort()) {
+		await pool.query(readFileSync(new URL(file, migrations), 'utf8'))
+	}
 	await pool.query('CREATE TABLE schema_migrations (name text PRIMARY KEY)')
 	return pool
 }

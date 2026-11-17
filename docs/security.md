@@ -27,14 +27,15 @@ Status: ✅ implemented and tested · 🔧 implemented, needs deployment-time ac
 - ✅ Logs are JSON; known token shapes (`sgamp_…`, `gh?_…`, `Bearer …`) and connection strings are redacted in both services, and in task events copied from Amp output.
 - ✅ No secrets in the database, images, or repository (`.env.example` has empty values).
 - ⚠️ The runner needs its own Amp access token (`/etc/amp-runner/runner.env`, root:amp-runner 0640). Amp threads on a runner inherit the runner's environment, so an agent on cx23 could read that token. Use a dedicated, revocable token (or a service account) for the runner, never the dispatcher's.
-- ⚠️ The deploy key lives in the runner's home and is readable by the agent (it must push with it). It is scoped to CookieOnce only.
+- ⚠️ The deploy keys live in the runner's home and are readable by the agent. The upstream key (`wronski-tech/photonics`) is read-only; the write key is scoped to the dedicated fork only (docs/pilot-photonics.md).
 
 **Repository safety**
-- 🔧 The GitHub ruleset on the default branch (runbook 1.1) is the enforcing control against direct pushes, force pushes, and deletion, including from the deploy key.
+- 🔧 The runner cannot write to the upstream at all: its upstream deploy key is read-only and task branches go to a fork. A GitHub ruleset on the default branch (runbook 1.1) needs GitHub Pro for a private repository and is not available on the current plan.
+- ✅ Protected paths (per project, `projects.protected_paths`) are enforced by the API: a PR is refused when the branch changes or renames any protected file, or when GitHub reports 300 or more changed files. Agent rules in the prompt are advisory (docs/pilot-photonics.md).
 - ✅ The runner's `pre-push` hook rejects pushes to anything but fast-forward `dep/task-*` branches (tested with real git). It is a guard rail: an agent could bypass it with `--no-verify`.
 - ✅ Amp is told to push only its task branch and never merge, deploy, or touch secrets (prompts/). DEP accepts a result only for the task's own branch and a full SHA.
 - ✅ Pull requests are opened by the API only after GitHub confirms the branch exists, its head is the reported commit, and it differs from the default branch. Failed tests, failed or empty runs never get a PR. DEP has no merge code path.
-- ✅ The GitHub App needs only Metadata (read), Contents (read), Pull requests (read/write), installed on CookieOnce only. No organization permissions.
+- ✅ The GitHub App needs only Metadata (read), Contents (read), Pull requests (read/write), installed on the Photonics repository (and its fork) only. No organization permissions.
 
 **Runner host (cx23)**
 - ✅ Dedicated system user `amp-runner`; the install script refuses to continue if it is in `sudo`, `admin`, `wheel`, or `docker` groups or mentioned in sudoers (tested in an Ubuntu 24.04 container).
@@ -54,6 +55,6 @@ Status: ✅ implemented and tested · 🔧 implemented, needs deployment-time ac
 
 ## Threat notes
 
-- **Prompt injection via repository content.** Amp reads CookieOnce code, which could contain instructions. Limits: the runner's OS permissions, the deploy key's single-repository scope, the ruleset, and human review of every PR. DEP never merges or deploys.
-- **Compromised MCP token.** Gives the ability to queue tasks on CookieOnce, read task history, and cancel tasks. It does not expose Amp or GitHub credentials. Rotate `DEP_API_TOKEN` in Coolify.
+- **Prompt injection via repository content.** Amp reads Photonics code, which could contain instructions. Limits: the runner's OS permissions, the read-only upstream key and fork-only write key, protected paths, and human review of every PR. DEP never merges or deploys.
+- **Compromised MCP token.** Gives the ability to queue tasks on Photonics, read task history, and cancel tasks. It does not expose Amp or GitHub credentials. Rotate `DEP_API_TOKEN` in Coolify.
 - **Compromised dispatcher.** Holds the Amp token; can start Amp threads on the allow-listed runner. Network-isolated from the internet-facing proxy except through the Compose network.

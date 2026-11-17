@@ -70,7 +70,12 @@ class GitHubApp:
         resp = await self._send("GET", f"/repos/{owner}/{repo}/compare/{base}...{head}")
         _raise_for(resp)
         data = resp.json()
-        return {"ahead_by": data["ahead_by"], "files_changed": len(data.get("files", []))}
+        paths: list[str] = []
+        for f in data.get("files", []):
+            paths.append(f["filename"])
+            if f.get("previous_filename"):  # a rename also changes the old path
+                paths.append(f["previous_filename"])
+        return {"ahead_by": data["ahead_by"], "files_changed": len(data.get("files", [])), "paths": paths}
 
     async def find_open_pull_request(self, owner: str, repo: str, branch: str) -> str | None:
         resp = await self._send(

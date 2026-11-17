@@ -24,6 +24,10 @@ The current directory is a clone of {{repository}}. Follow these steps in order.
 - Do not read, print, or copy secrets such as `.env` files, keys, or tokens. Do not use sudo.
 - Do not modify any other repository or directory outside this clone.
 
+## Project rules
+
+{{project_rules}}
+
 ## Final message
 
 End your final message with exactly one block in this format, with valid JSON inside:

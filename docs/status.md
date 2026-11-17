@@ -1,5 +1,9 @@
 # PoC status: test evidence, limitations, resources
 
+> Since the Photonics pilot configuration (docs/pilot-photonics.md) the active project is `photonics` on
+> runner `dep-photonics-cx23`. The evidence below was recorded for the earlier CookieOnce placeholder
+> configuration and is kept unchanged as history.
+
 Recorded 2026-11-16. "Live" means real services were used; "mocked" means a test double stood in.
 
 ## Environment used for verification

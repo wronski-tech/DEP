@@ -42,14 +42,13 @@ async def migrate(engine: AsyncEngine, settings: Settings) -> list[str]:
 
 
 async def seed(engine: AsyncEngine, settings: Settings) -> None:
-    owner, _, name = settings.cookieonce_repository.partition("/")
+    owner, _, name = settings.photonics_repository.partition("/")
     params = {
         "repo_owner": owner,
         "repo_name": name,
-        "default_branch": settings.cookieonce_default_branch,
-        "runner_id": settings.cookieonce_runner_id,
-        "runner_dir": settings.cookieonce_runner_dir,
-        "test_command": settings.cookieonce_test_command,
+        "default_branch": settings.photonics_default_branch,
+        "runner_id": settings.photonics_runner_id,
+        "runner_dir": settings.photonics_runner_dir,
     }
     async with engine.begin() as conn:
         for path in sorted(settings.seeds_dir.glob("*.sql")):

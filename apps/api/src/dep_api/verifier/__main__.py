@@ -59,6 +59,9 @@ async def main() -> None:
                                seccomp_profile=str(settings.seccomp_profile) if settings.seccomp_profile else None)
     verifier = Verifier(settings, runtime)
     client = InternalClient(settings.api_url, settings.token.get_secret_value(), settings.worker_id)
+    if settings.runtime == "podman":
+        # Fails closed: an engine the sandbox was not validated with stops the service before any job.
+        log.info("container engine", extra={"ctx": {"engine": await runtime.check_compat()}})
     await runtime.remove_leftovers()
     log.info("verifier started", extra={"ctx": {"project": settings.project, "worker": settings.worker_id}})
     while True:

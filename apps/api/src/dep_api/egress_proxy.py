@@ -7,6 +7,12 @@ any non-public address (private, loopback, link-local, metadata, ...), and conne
 checked, so a DNS answer cannot redirect a tunnel to an internal service. Everything else gets an HTTP
 error and is logged. TLS is not intercepted: the proxy sees only host names and byte counts.
 
+It listens on the host's loopback only (127.0.0.1 or ::1; any other listen address is refused at
+startup) and answers only loopback peers. Containers reach it through pasta's gateway mapping
+(containers.conf `--map-gw`: the gateway address is translated to the host's 127.0.0.1), so it is never
+bound to a public interface; nftables additionally drops the port on every interface but `lo` and lets
+only dep-sandbox's sockets connect to it (docs/execution-plane.md, "Network").
+
     python -m dep_api.egress_proxy        # settings from DEP_EGRESS_* (see EgressSettings)
 """
 
@@ -18,7 +24,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from dep_api.logging import configure_logging
@@ -37,6 +43,7 @@ _BLOCKED = [ipaddress.ip_network(n) for n in (
 class EgressSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="DEP_EGRESS_", extra="ignore")
 
+    # Loopback only: 127.0.0.1 (the address pasta's gateway mapping reaches) or ::1.
     listen_host: str = "127.0.0.1"
     listen_port: int = Field(default=3128, ge=1, le=65535)
     # One host name per line; "*.example.com" allows subdomains (not example.com itself). # comments.
@@ -46,6 +53,18 @@ class EgressSettings(BaseSettings):
     max_connections: int = Field(default=256, ge=1)
     idle_timeout_s: float = Field(default=300, gt=0)
     connect_timeout_s: float = Field(default=15, gt=0)
+
+    @field_validator("listen_host")
+    @classmethod
+    def _loopback_only(cls, value: str) -> str:
+        try:
+            loopback = ipaddress.ip_address(value).is_loopback
+        except ValueError:
+            loopback = False
+        if not loopback:
+            raise ValueError(f"listen_host must be a loopback address (127.0.0.1 or ::1), not {value!r}: "
+                             "the proxy must never listen on a public interface")
+        return value
 
 
 def load_allowlist(path: Path) -> list[str]:
@@ -84,6 +103,14 @@ async def system_resolver(host: str, port: int) -> list[str]:
     return [str(info[4][0]) for info in infos]
 
 
+def _peer_is_loopback(writer: asyncio.StreamWriter) -> bool:
+    peer = writer.get_extra_info("peername")
+    try:
+        return bool(peer) and ipaddress.ip_address(peer[0]).is_loopback
+    except ValueError:
+        return False
+
+
 class EgressProxy:
     def __init__(self, allowlist: list[str], *, resolver: Resolver = system_resolver,
                  address_check: Callable[[str], bool] | None = None, max_connections: int = 256,
@@ -104,23 +131,37 @@ class EgressProxy:
                 await _reply(writer, 503, "too many connections")
                 return
             async with self.slots:
+                if not _peer_is_loopback(writer):
+                    # Unreachable while it listens on loopback; a second line of defence if it did not.
+                    decision = "peer_not_loopback"
+                    await _reply(writer, 403, "forbidden")
+                    return
                 try:
                     head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
                 except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError):
                     decision = "bad_request"
                     await _reply(writer, 400, "bad request")
                     return
-                method, _, rest = head.split(b"\r\n", 1)[0].decode("latin-1").partition(" ")
-                target = rest.split(" ", 1)[0]
+                line = head.split(b"\r\n", 1)[0]
+                parts = line.decode("ascii", errors="replace").split(" ")
+                if len(parts) != 3 or not line.isascii() or not parts[2].startswith("HTTP/1."):
+                    decision = "bad_request"
+                    await _reply(writer, 400, "bad request")
+                    return
+                method, target = parts[0], parts[1]
                 if method != "CONNECT":
                     decision = "method"
                     await _reply(writer, 405, "only CONNECT is allowed")
                     return
                 host, _, port_text = target.rpartition(":")
-                port = int(port_text) if port_text.isdigit() else 0
+                port = int(port_text) if port_text.isascii() and port_text.isdigit() and len(port_text) <= 5 else 0
                 if port != 443 or not host or host.startswith("["):
                     decision = "port_or_literal"
                     await _reply(writer, 403, "only host names on port 443")
+                    return
+                if len(host) > 253 or any(not (c.isascii() and (c.isalnum() or c in ".-")) for c in host):
+                    decision = "bad_host"
+                    await _reply(writer, 400, "bad request")
                     return
                 try:
                     ipaddress.ip_address(host)

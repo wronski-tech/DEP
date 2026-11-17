@@ -6,13 +6,18 @@
 # container. Uses only synthetic canaries; no real secret is read or needed. Run as root after
 # install-verifier.sh, setup-sandbox-fs.sh and install-firewall.sh.
 #
-#   sudo ./check-sandbox.sh [--image IMAGE] [--proxy 169.254.1.2:3128]
+#   sudo ./check-sandbox.sh [--image IMAGE] [--proxy GATEWAY:3128] [--apparmor-policy required|accept-unconfined]
+#
+# --proxy defaults to DEP_VERIFIER_EGRESS_PROXY from /etc/dep-verifier/verifier.env, else the default
+# gateway (pasta maps it to the host's 127.0.0.1, where the proxy listens). The AppArmor policy is the
+# one check-host.sh uses (default required; /etc/dep-verifier/host-policy.env).
 #
 # Exit code 1 when any check fails. Removes everything it creates, also on failure.
 set -uo pipefail
 
 IMAGE="localhost/dep-sandbox-photonics:1"
-PROXY="169.254.1.2:3128"
+PROXY=""
+POLICY=""
 SOCKET="unix:///run/dep-sandbox/podman.sock"
 SECCOMP=/etc/dep-verifier/seccomp.json
 WORK=/srv/dep-sandbox/work
@@ -21,11 +26,21 @@ while [ $# -gt 0 ]; do
 	--image) IMAGE="$2"; shift 2 ;;
 	--proxy) PROXY="$2"; shift 2 ;;
 	--work) WORK="$2"; shift 2 ;;
+	--apparmor-policy) POLICY="$2"; shift 2 ;;
 	*) echo "unknown argument: $1" >&2; exit 2 ;;
 	esac
 done
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 2; }
+if [ -z "$PROXY" ]; then
+	PROXY="$(sed -n 's|^DEP_VERIFIER_EGRESS_PROXY=http://||p' /etc/dep-verifier/verifier.env 2>/dev/null | tail -1)"
+	[ -n "$PROXY" ] || PROXY="$(ip -4 route show default | awk '{print $3; exit}'):3128"
+fi
 [[ "$PROXY" =~ ^[0-9.]+:[0-9]{1,5}$ ]] || { echo "invalid --proxy" >&2; exit 2; }
+if [ -z "$POLICY" ] && [ -r /etc/dep-verifier/host-policy.env ]; then
+	POLICY="$(sed -n 's/^DEP_APPARMOR_POLICY=\([a-z-]*\).*/\1/p' /etc/dep-verifier/host-policy.env | tail -1)"
+fi
+POLICY="${POLICY:-required}"
+case "$POLICY" in required|accept-unconfined) ;; *) echo "invalid --apparmor-policy" >&2; exit 2 ;; esac
 
 SUID="$(id -u dep-sandbox)"
 TAG="dep-smoke-$$"
@@ -64,7 +79,7 @@ echo "== identity and privileges =="
 out="$(sbx --network none --memory 256m --memory-swap 256m --cpus 0.5 --pids-limit 64 --entrypoint /bin/sh "$IMAGE" -c '
 id -u; id -g; id -G
 grep -E "^(CapEff|CapBnd|NoNewPrivs|Seccomp):" /proc/self/status
-cat /proc/self/attr/current 2>/dev/null || echo "apparmor: n/a"
+echo "apparmor=$(cat /proc/self/attr/apparmor/current 2>/dev/null || cat /proc/self/attr/current 2>/dev/null || echo n/a)"
 cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max /sys/fs/cgroup/cpu.max /sys/fs/cgroup/pids.max
 ls /var/run/docker.sock /run/docker.sock /run/podman/podman.sock /run/dep-sandbox/podman.sock /run/user 2>&1 | grep -c "No such file"
 touch /etc/x 2>&1 | grep -c "Read-only"
@@ -77,10 +92,10 @@ check "no effective capabilities" "$(grep -q 'CapEff:	0000000000000000' <<<"$out
 check "no capability bounding set" "$(grep -q 'CapBnd:	0000000000000000' <<<"$out"; echo $?)" "$(grep CapBnd <<<"$out" | tr -s '\t ' ' ')"
 check "NoNewPrivs" "$(grep -q 'NoNewPrivs:	1' <<<"$out"; echo $?)" "$(grep NoNewPrivs <<<"$out" | tr -s '\t ' ' ')"
 check "seccomp filter mode" "$(grep -q 'Seccomp:	2' <<<"$out"; echo $?)" "$(grep 'Seccomp:' <<<"$out" | tr -s '\t ' ' ')"
-aa="$(grep -A0 -E '^(apparmor: n/a|unconfined|containers-default|[a-z].*\(enforce\))' <<<"$out" | head -1)"
-if [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ]; then
-	row WARN "AppArmor profile of the container" "${aa:-?} (rootless Podman applies none; podman#15874)"
-else row "NOTE" "AppArmor" "not enabled in this kernel"; fi
+aa="$(sed -n 's/^apparmor=//p' <<<"$out" | head -1)"
+aa_row="$("$(dirname "$0")/check-apparmor.sh" --policy "$POLICY" --container-label "${aa:-n/a}" | grep '|apparmor-containers|')"
+IFS='|' read -r aa_st _ aa_msg <<<"$aa_row"
+case "$aa_st" in PASS|FAIL|WARN) row "$aa_st" "AppArmor confinement of the container" "$aa_msg" ;; *) row NOTE "AppArmor confinement of the container (NOT TESTED)" "$aa_msg" ;; esac
 check "memory limit 256 MiB in the container" "$([ "$(sed -n '/^[0-9]\{9\}$/p' <<<"$out" | head -1)" = 268435456 ]; echo $?)" "memory.max=$(grep -m1 -E '^[0-9]{9}$' <<<"$out")"
 check "no swap" "$(grep -qx 0 <<<"$out"; echo $?)" "memory.swap.max=0"
 check "CPU quota 0.5" "$(grep -qx '50000 100000' <<<"$out"; echo $?)" "cpu.max=$(grep -E '^[0-9]+ 100000$' <<<"$out")"
@@ -168,7 +183,7 @@ net() { sbx --network "$1" --entrypoint python3 "$IMAGE" -c "import socket,sys
 try: socket.create_connection(('$2', $3), 4); print('open')
 except OSError as e: print('closed')" 2>/dev/null || echo error; }
 check "--network none: no internet" "$([ "$(net none 1.1.1.1 443)" = closed ]; echo $?)" "1.1.1.1:443"
-for t in 169.254.169.254:80 169.254.1.2:22 127.0.0.1:22 10.0.0.1:22 192.168.0.1:22 1.1.1.1:443; do
+for t in "${PROXY%:*}:22" 169.254.169.254:80 169.254.1.2:22 10.0.0.1:22 192.168.0.1:22 1.1.1.1:443; do
 	check "network check: $t blocked" "$([ "$(net pasta "${t%:*}" "${t##*:}")" = closed ]; echo $?)" "pasta"
 done
 check "network check: egress proxy reachable" "$([ "$(net pasta "${PROXY%:*}" "${PROXY##*:}")" = open ]; echo $?)" "$PROXY"

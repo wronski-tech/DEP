@@ -29,7 +29,7 @@
                          │   ▼                                                                               │
                          │ dep-sandbox (rootless Podman, no credentials)                                     │
                          │   export container (workspace read-only), one container per check, test DB       │
-                         │   network: nftables by UID ─▶ only dep-egress :3128 and DNS                       │
+                         │   network: nftables by UID ─▶ only dep-egress 127.0.0.1:3128 (via pasta gw) + DNS │
                          │ dep-egress.service (allowlisting HTTPS proxy)  ──443 to allowlisted hosts──────▶ │── PyPI, npm, fonts
                          │                                                                                   │
                          │ dep-publisher.service (user dep-publisher)                 ──HTTPS /internal/───▶┼── api

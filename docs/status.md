@@ -2,8 +2,51 @@
 
 > Since the Photonics pilot configuration (docs/pilot-photonics.md) the active project is `photonics` on
 > runner `dep-photonics-cx23`. The evidence under "Acceptance tests" was recorded for the earlier
-> CookieOnce placeholder configuration and is kept unchanged as history. Phases 2.4 (execution plane
-> hardening) and 2.3 (independent verification) are summarised in the next sections.
+> CookieOnce placeholder configuration and is kept unchanged as history. Phases 2.5 (host compatibility
+> and network hardening), 2.4 (execution plane hardening) and 2.3 (independent verification) are
+> summarised in the next sections.
+
+## Phase 2.5: host compatibility and network security hardening (2026-11-17)
+
+Nothing was deployed; no Hetzner server, cloud firewall, DNS, GitHub resource or secret was touched.
+Two environments, never to be confused with the target host:
+
+- **orb**: Debian 13, kernel 6.1, Podman 5.4.2, crun 1.21, pasta 2025-05-03, nftables 1.1.3, systemd 257,
+  no AppArmor;
+- **Ubuntu container**: a disposable privileged `ubuntu:24.04` (24.04.5) container on the orb with
+  Ubuntu's packages (Podman 4.9.3, crun 1.14.1, pasta 2024-02-20, netavark 1.4.0, nftables 1.0.9), on the
+  orb's kernel, without systemd as PID 1 and without AppArmor. Package behaviour only, not host behaviour.
+
+| Item | Result |
+| --- | --- |
+| Egress proxy exposure (Phase 2.4: `0.0.0.0:3128`) | ✅ fixed: listens on 127.0.0.1 only (other listen addresses refused at start, non-loopback peers 403); nftables drops 3128 on every interface but `lo` and from every local user but dep-sandbox; Hetzner Cloud Firewall documented as required. External IPv4 and IPv6 clients (network-namespace fixture) blocked with the rule counter rising, in the orb and the Ubuntu container |
+| Proxy path that works on Podman 4.9 and 5.x | ✅ `pasta_options = ["--map-gw"]`, proxy at the default gateway (Ubuntu's pasta has no `169.254.1.2` mapping: the Phase 2.4 address would not have worked on Ubuntu) |
+| Ubuntu 24.04 package gaps found by running them | ✅ fixed in install-verifier.sh: catatonit (every `--init` container failed), netavark + aardvark-dns (silent CNI fallback), slirp4netns (Podman 4.9 internal networks), uv's Python outside root's home (the proxy could not start), Podman API restart after a config change |
+| Container engine check, fail closed | ✅ `check-podman-compat.sh` (fresh Ubuntu with only `podman`: 6 FAIL, exit 1); the verifier refuses Podman < 4.9, non-crun, CNI, rootful, cgroup v1 |
+| AppArmor | ⚠️ not executable here (no AppArmor in either environment). Rootless Podman rejects named profiles (source, reproduced in the Ubuntu container), so containers cannot be confined through Podman. Policy `required` by default: preflight FAILs on the host until an Admin records `accept-unconfined` (then WARN, never PASS) |
+| Preflight | ✅ read-only (proved: no files changed, no service started, ruleset unchanged); PASS/WARN/FAIL/NOT TESTED; exit 3 for an untested critical control |
+| Network checks | ✅ verdicts need the expected rule's counter to rise; unreachable targets are INCONCLUSIVE (negative control without the firewall: 18 FAIL and 11 INCONCLUSIVE, no false PASS) |
+| Photonics, installed `dep-verifier.service`, Podman 5.4.2, proxy at the gateway | ✅ 11/11 passed twice, 416 s and 418 s (orb); verifier peak 81 MiB, proxy 48 MiB |
+| Ubuntu container, Podman 4.9.3: seccomp profile, keep_original_groups, tmpfs `U`, k8s-file size limit, `rm -f -t 0`, remote API, nft template | ✅ |
+| Ubuntu container, Podman 4.9.3: internal network for the test database | ⏳ not validated: rootless netns setup fails inside the nested container; host validation required |
+| Ubuntu container: cgroup limits | ⏳ not enforceable there (no systemd delegation); host validation required |
+
+```
+(cd apps/api && uv run pytest -q)                 214 passed, 0 failed, 0 skipped (47 new: proxy, host checks, engine check)
+mypy --strict apps/api/src/dep_api                no issues (23 files)
+(cd apps/dispatcher && npx tsc --noEmit && npm test)   ok · 40 passed
+bash tests/runner/pre-push.test.sh                6/6 ok
+shellcheck -S warning -e SC2319,SC2054            clean (security, nftables, verifier, runner scripts)
+systemd-analyze verify (dep-verifier, dep-publisher, dep-egress)   ok
+check-podman-compat.sh                            orb 0 missing · Ubuntu container 0 missing · bare Ubuntu + podman: 6 FAIL
+check-host.sh (orb)                               89 PASS, 4 WARN, 0 FAIL, 2 NOT TESTED (AppArmor) → exit 3
+check-sandbox.sh (orb)                            47 PASS, AppArmor NOT TESTED
+check-network.sh (orb)                            45 PASS, 0 FAIL, 3 INCONCLUSIVE (no IPv6 route) → exit 3
+check-network.sh (orb, firewall removed)          18 FAIL, 11 INCONCLUSIVE (negative control)
+check-network.sh (Ubuntu container)               39 PASS, 1 FAIL (internal network, nested), 4 INCONCLUSIVE
+```
+
+Details: docs/execution-plane.md sections 7, 10, 16 and 17.
 
 ## Phase 2.4: execution plane hardening (2026-11-17)
 
@@ -130,6 +173,11 @@ docker compose build/up (production file)            4 services healthy; MCP and
   installation ID and private key (runbook 1.2), and the deploy key added (runbook 1.3). Then run
   runbook step 5 with `DEP_IT_CREATE_PR=true`.
 - **Hetzner deployment.** Prepared, not executed, by instruction (runbook steps 2–4).
+- **Execution host validation (Phase 2.5).** Ubuntu 24.04 behaviour is known only from a container on a
+  Debian kernel: AppArmor, cgroup delegation, systemd units, Podman 4.9's internal network for the test
+  database, the 6.8 kernel and IPv6 must be validated on the real host (docs/execution-plane.md, section 4).
+- **AppArmor policy decision (Admin).** `required` blocks deployment; `accept-unconfined` must be recorded
+  explicitly (docs/execution-plane.md, section 10).
 - **Amp access tokens** for the dispatcher container and the runner (runbook step 0).
 
 ## Known limitations

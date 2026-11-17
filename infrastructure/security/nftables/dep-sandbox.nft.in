@@ -1,27 +1,39 @@
 #!/usr/sbin/nft -f
-# DEP execution plane: egress policy for sandbox containers (docs/execution-plane.md, "Network").
+# DEP execution plane: egress policy for sandbox containers and inbound protection of the egress proxy
+# (docs/execution-plane.md, "Network").
 #
 # Template rendered by install-firewall.sh (SANDBOX_UID, PROXY_PORT, DNS_SERVERS_V4,
-# DNS_SERVERS_V6_ELEMENTS, each between @ signs). It owns only the table `inet dep_sandbox` and never touches any other table, so
-# it coexists with ufw, Docker, Hetzner's or an admin's own rules. Loading it again replaces the table
-# atomically (the `table` + `delete table` + `table` sequence below), which makes it idempotent.
+# DNS_SERVERS_V6_ELEMENTS, each between @ signs). It owns only the table `inet dep_sandbox` and never
+# touches any other table, so it coexists with ufw, Docker, Hetzner's or an admin's own rules. Loading it
+# again replaces the table atomically (the `table` + `delete table` + `table` sequence below, in one
+# nft transaction), which makes it idempotent. The `inet` family covers IPv4 and IPv6 with every rule.
 #
 # Why by UID: every packet a rootless Podman container sends leaves the host from a process owned by
 # dep-sandbox (pasta for network checks; nothing for --network none; netavark internal networks are
 # inside dep-sandbox's namespace and have no route out). So "socket owner is dep-sandbox" covers the
 # containers and nothing else; the verifier, publisher and agent run as other users.
 #
+# The egress proxy (dep-egress) listens on 127.0.0.1:PROXY_PORT only. Containers reach it through
+# pasta's gateway mapping (containers.conf `--map-gw`: the container's gateway address is translated
+# to the host's loopback), so pasta, as dep-sandbox, connects to 127.0.0.1:PROXY_PORT over "lo".
+#
+# Proxy port, for every socket owner (defence in depth on top of the loopback-only listen address and
+# the Hetzner Cloud Firewall):
+#   - input: dropped on every interface except "lo", IPv4 and IPv6: no external client, Docker bridge,
+#     VPN or other container network can open it, even if the proxy were bound to 0.0.0.0;
+#   - output on "lo": only dep-sandbox may connect; other local users, including root and the
+#     containers of other users, are dropped (so the proxy is not a relay for the rest of the host).
 # Policy for dep-sandbox sockets:
-#   - loopback: only the egress proxy port (PROXY_PORT). pasta delivers a container's connection to
-#     its host-loopback address (169.254.1.2) through the host's loopback interface, using the host's
-#     primary address as the destination, not 127.0.0.1 (verified with counters); so the rule matches
-#     any destination on "lo" and the proxy must listen on 0.0.0.0 or that address. Every other local
-#     service is reachable otherwise (verified);
+#   - loopback: only the egress proxy port. Every other local service (SSH, the Podman API, databases,
+#     the agent) is dropped, also when reached through pasta's address mappings (the gateway and, on
+#     Podman >= 5.3, 169.254.1.2 both end on "lo");
 #   - DNS: only to the configured resolvers, UDP and TCP 53 (pasta forwards container DNS to them);
 #   - everything else is dropped and counted: the internet directly, private ranges, the host's own
 #     addresses, link-local and the metadata service, the Control Plane.
 # Inbound to dep-sandbox: rootless containers cannot publish ports without pasta -t, which the verifier
 # never uses; the input chain still drops new connections to sockets owned by dep-sandbox.
+# Every rule has an inline counter and a comment: check-network.sh reads the counters to prove that a
+# refused probe was dropped by this table and not lost for another reason.
 
 table inet dep_sandbox
 delete table inet dep_sandbox
@@ -39,6 +51,9 @@ table inet dep_sandbox {
 	chain output {
 		type filter hook output priority filter - 10; policy accept;
 
+		# The proxy is for the sandbox only: no other local user may open it.
+		oifname "lo" tcp dport @PROXY_PORT@ ct state new meta skuid != @SANDBOX_UID@ counter drop comment "egress proxy: other local users"
+
 		meta skuid != @SANDBOX_UID@ accept
 
 		ct state established,related accept
@@ -48,8 +63,8 @@ table inet dep_sandbox {
 		oifname "lo" counter drop comment "host loopback"
 
 		# Name resolution through the configured resolvers only.
-		ip daddr @dns4 meta l4proto { udp, tcp } th dport 53 accept
-		ip6 daddr @dns6 meta l4proto { udp, tcp } th dport 53 accept
+		ip daddr @dns4 meta l4proto { udp, tcp } th dport 53 counter accept comment "dns4"
+		ip6 daddr @dns6 meta l4proto { udp, tcp } th dport 53 counter accept comment "dns6"
 
 		# Everything else, including the internet: the network checks go through the proxy.
 		counter drop comment "everything else"
@@ -57,6 +72,8 @@ table inet dep_sandbox {
 
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
+		# The egress proxy port is never open from outside the host, IPv4 or IPv6.
+		iifname != "lo" tcp dport @PROXY_PORT@ counter drop comment "egress proxy from outside"
 		ct state new meta skuid @SANDBOX_UID@ counter drop comment "inbound to sandbox sockets"
 	}
 }

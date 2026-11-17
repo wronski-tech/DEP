@@ -21,7 +21,7 @@ ChatGPT ──MCP (Streamable HTTP, Bearer)──▶ api (FastAPI + MCP SDK) ─
 ```
 
 More detail: [docs/architecture.md](docs/architecture.md) · deployment: [docs/runbook.md](docs/runbook.md) ·
-execution plane (runner host hardening, firewall, sandbox, acceptance checks):
+execution plane (runner host hardening, firewall, sandbox, Ubuntu 24.04 compatibility, acceptance checks):
 [docs/execution-plane.md](docs/execution-plane.md) · security: [docs/security.md](docs/security.md) · test
 evidence and limitations: [docs/status.md](docs/status.md).
 
@@ -37,7 +37,7 @@ evidence and limitations: [docs/status.md](docs/status.md).
 | `infrastructure/docker/` | Compose deployment, dev Compose, Dockerfiles |
 | `infrastructure/runner/` | systemd unit, install script, and push guard hook for the runner host |
 | `infrastructure/verifier/` | verifier, publisher and egress units, install script, dep-sandbox Podman configuration, Photonics sandbox image, example env files |
-| `infrastructure/security/` | execution host: read-only preflight, sandbox and network acceptance checks, sandbox filesystem with XFS quotas, nftables firewall (install, rollback), seccomp profile, egress allowlist |
+| `infrastructure/security/` | execution host: container-stack and AppArmor checks, read-only preflight, sandbox and network acceptance checks, sandbox filesystem with XFS quotas, nftables firewall (install, rollback), seccomp profile, egress allowlist |
 | `tests/` | API, verifier (git, sandbox), dispatcher, runner hook, and live end-to-end tests |
 
 ## MCP tools
@@ -83,8 +83,11 @@ docker compose -f infrastructure/docker/docker-compose.dev.yml up -d --wait
                                                                  # verifier git + sandbox + flow (needs Docker)
 (cd apps/dispatcher && npx tsc --noEmit && npm test)             # dispatcher (Amp SDK mocked)
 bash tests/runner/pre-push.test.sh                               # push guard hook with real git
-# On the execution host only (root; changes nothing except throwaway containers):
-sudo infrastructure/security/check-host.sh && sudo infrastructure/security/check-sandbox.sh \
+# On the execution host only (root; changes nothing except throwaway containers and, for a few seconds,
+# check-network.sh's network-namespace fixture). check-host.sh exits 3 when a critical control is untested;
+# check-network.sh exits 3 when a row is inconclusive. Neither 3 is a pass.
+sudo infrastructure/security/check-podman-compat.sh && sudo infrastructure/security/check-host.sh \
+  && sudo infrastructure/security/check-sandbox.sh \
   && sudo infrastructure/security/check-network.sh --control-plane <cx33-ip>:443
 # Live, billed, opt-in: real API + dispatcher + Amp runner + git remote
 (cd apps/api && DEP_IT_MCP_URL=... DEP_IT_TOKEN=... DEP_IT_GIT_REMOTE=... uv run pytest ../../tests/integration -v -s)

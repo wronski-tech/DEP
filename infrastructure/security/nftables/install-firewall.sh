@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Installs the DEP sandbox egress rules (dep-sandbox.nft.in) on the execution host. Run as root.
+# Installs the DEP sandbox egress rules and the egress proxy's inbound protection (dep-sandbox.nft.in)
+# on the execution host. Run as root.
 #
 #   sudo ./install-firewall.sh                 # dry run: render, validate, show the diff; changes nothing
 #   sudo ./install-firewall.sh --apply         # the same, then asks for confirmation and activates
@@ -71,8 +72,12 @@ for ip in "${DNS[@]}"; do
 	esac
 done
 [ ${#DNS4[@]} -gt 0 ] || fail "no IPv4 resolver found; pass --dns"
-if ss -Hltn "sport = :$PROXY_PORT" | grep -q .; then
-	echo "proxy port $PROXY_PORT: in use (expected: dep-egress)"
+if listen="$(ss -Hltn "sport = :$PROXY_PORT" | awk '{print $4}')" && [ -n "$listen" ]; then
+	echo "proxy port $PROXY_PORT: in use (expected: dep-egress on 127.0.0.1)"
+	if grep -qvE '^(127\.[0-9.]+|\[::1\]):' <<<"$listen"; then
+		echo "WARNING: port $PROXY_PORT listens on a non-loopback address ($(tr '\n' ' ' <<<"$listen")); these rules drop it" >&2
+		echo "         from outside, but the proxy must listen on 127.0.0.1 (DEP_EGRESS_LISTEN_HOST)" >&2
+	fi
 else
 	echo "WARNING: nothing listens on port $PROXY_PORT yet; network checks fail until dep-egress runs" >&2
 fi

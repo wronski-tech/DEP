@@ -94,7 +94,16 @@ done
 
 # 4. Rootless Podman for dep-sandbox: packages, subordinate IDs (a range no other user has), a lingering
 #    user manager with delegated cgroup controllers, its configuration, and the API socket.
-apt-get install -y --no-install-recommends podman crun uidmap passt fuse-overlayfs nftables xfsprogs >/dev/null
+# netavark and aardvark-dns explicitly: without them Ubuntu's Podman 4.9 silently uses CNI, which cannot
+# resolve the test database's network alias (containers.conf also pins network_backend = "netavark").
+# slirp4netns: Podman 4.9 (Ubuntu 24.04) sets up the rootless network namespace behind netavark
+# networks, here the test database's internal network, with slirp4netns even when containers use
+# pasta (Podman 5 uses pasta for it). Found by running the network checks on 4.9.3.
+# catatonit: the init process behind --init, only "Recommended" by Ubuntu's podman (without it every
+# container fails: 'lookup init binary: exec: "catatonit"').
+apt-get install -y --no-install-recommends podman crun uidmap passt slirp4netns catatonit fuse-overlayfs \
+	netavark aardvark-dns nftables xfsprogs >/dev/null
+"$SECURITY/check-podman-compat.sh" || fail "this Podman/pasta/crun combination is not supported (see above)"
 if ! grep -q '^dep-sandbox:' /etc/subuid; then
 	grep -qE '^[^:]+:400000:' /etc/subuid /etc/subgid && fail "subordinate range 400000-465535 is taken; edit this script"
 	usermod --add-subuids 400000-465535 --add-subgids 400000-465535 dep-sandbox
@@ -108,6 +117,10 @@ for c in cpu memory pids; do
 	case " $controllers " in *" $c "*) ;; *) fail "cgroup controller $c is not delegated to dep-sandbox; sandbox limits would not apply (docs/execution-plane.md, cgroups)" ;; esac
 done
 [ "$(stat -c %a /dev/net/tun)" = 666 ] || fail "/dev/net/tun is not 0666; pasta (rootless networking) needs it"
+# Containers reach the egress proxy at the host's default IPv4 gateway address, which pasta's --map-gw
+# translates to the host's 127.0.0.1 (containers.conf).
+GW="$(ip -4 route show default | awk '{print $3; exit}')"
+[[ "$GW" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || fail "no IPv4 default gateway: containers could not reach the egress proxy"
 cfg=/var/lib/dep-sandbox/.config
 install -d -o dep-sandbox -g dep-sandbox -m 0755 "$cfg" "$cfg/containers" "$cfg/systemd" "$cfg/systemd/user"
 install -o dep-sandbox -g dep-sandbox -m 0644 "$HERE/sandbox-user/containers.conf" "$cfg/containers/containers.conf"
@@ -122,6 +135,9 @@ EOF
 as_sandbox() { sudo -u dep-sandbox -H env XDG_RUNTIME_DIR="/run/user/$SUID" "$@"; }
 systemctl --user -M dep-sandbox@ daemon-reload
 systemctl --user -M dep-sandbox@ enable --now dep-podman.socket
+# A running API service keeps the containers.conf it started with (found in testing: an updated
+# pasta_options had no effect until the restart). Containers run under conmon and survive it.
+systemctl --user -M dep-sandbox@ try-restart dep-podman.service
 as_sandbox podman system migrate >/dev/null 2>&1 || true
 [ "$(as_sandbox podman info --format '{{.Store.GraphRoot}}')" = "$SANDBOX_FS/storage" ] || fail "Podman storage of dep-sandbox is not on $SANDBOX_FS/storage"
 # Images are fetched by dep-sandbox, whose network the sandbox firewall (step 9) restricts to the
@@ -142,20 +158,35 @@ install -d -m 0755 /etc/dep-verifier
 install -m 0644 "$SECURITY/seccomp/dep-sandbox.json" /etc/dep-verifier/seccomp.json
 
 # 6. DEP code, owned by root and read-only for the services.
+# DEP needs Python 3.13; Ubuntu 24.04 has 3.12, so uv installs its own interpreter. It must not land in
+# root's home (the default): the services run as other users with ProtectHome=true and could not
+# execute it. Found on Ubuntu 24.04 in a container test.
+command -v uv >/dev/null || fail "uv not found; install it first (docs/runbook.md)"
+export UV_PYTHON_INSTALL_DIR=/opt/dep-python
 (cd "$DEP_CHECKOUT/apps/api" && uv sync --frozen --no-dev)
+[ -d /opt/dep-python ] && chmod -R a+rX /opt/dep-python
+py="$(readlink -f "$DEP_CHECKOUT/apps/api/.venv/bin/python")"
+case "$py" in /root/*|/home/*) fail "the venv's interpreter $py is under /root or /home; services cannot run it" ;; esac
+sudo -u dep-egress "$DEP_CHECKOUT/apps/api/.venv/bin/python" -c 'import dep_api' || fail "dep-egress cannot run $py"
 
 # 7. Egress proxy: allowlist and settings (root-owned, world-readable: no secrets).
 install -d -m 0755 /etc/dep-egress
 [ -f /etc/dep-egress/allowlist ] || install -m 0644 "$SECURITY/egress-allowlist.photonics" /etc/dep-egress/allowlist
 [ -f /etc/dep-egress/egress.env ] || cat >/etc/dep-egress/egress.env <<'EOF'
-# The proxy must listen where pasta delivers container connections to 169.254.1.2 (the host's own
-# address on the loopback interface); 0.0.0.0 with the host firewall closing the port to the outside.
-DEP_EGRESS_LISTEN_HOST=0.0.0.0
+# Loopback only (the proxy refuses anything else): containers reach it through pasta's gateway
+# mapping, which ends on the host's 127.0.0.1. nftables also drops the port on every other interface.
+DEP_EGRESS_LISTEN_HOST=127.0.0.1
 DEP_EGRESS_LISTEN_PORT=3128
 DEP_EGRESS_ALLOWLIST_FILE=/etc/dep-egress/allowlist
 # Additionally refused networks, as a JSON list, for example the Control Plane's public address:
 # DEP_EGRESS_DENY_NETWORKS=["203.0.113.10/32"]
 EOF
+if grep -qE '^DEP_EGRESS_LISTEN_HOST=' /etc/dep-egress/egress.env && ! grep -qE '^DEP_EGRESS_LISTEN_HOST=(127\.0\.0\.1|::1)\s*(#.*)?$' /etc/dep-egress/egress.env; then
+	# Phase 2.4 installs listened on 0.0.0.0. Tightening it is never a weakening; the old file is kept.
+	cp -p /etc/dep-egress/egress.env "/etc/dep-egress/egress.env.bak-$(date -u +%Y%m%dT%H%M%SZ)"
+	sed -i -E 's/^DEP_EGRESS_LISTEN_HOST=.*/DEP_EGRESS_LISTEN_HOST=127.0.0.1/' /etc/dep-egress/egress.env
+	echo "egress proxy: listen address changed to 127.0.0.1 (backup next to /etc/dep-egress/egress.env)"
+fi
 
 # 8. Environment files, filled in manually (tokens from the API's DEP_VERIFIER_TOKEN / DEP_PUBLISHER_TOKEN).
 install -d -m 0750 -g dep-verifier /etc/dep-verifier
@@ -183,10 +214,11 @@ DEP_VERIFIER_SECCOMP_PROFILE=/etc/dep-verifier/seccomp.json
 DEP_VERIFIER_SANDBOX_IMAGE=localhost/dep-sandbox-photonics:1
 DEP_VERIFIER_EXPORT_GROUP=keep-groups
 DEP_VERIFIER_NETWORK_MODE=pasta
-DEP_VERIFIER_EGRESS_PROXY=http://169.254.1.2:3128
+# The host's default gateway as containers see it; pasta (--map-gw) maps it to 127.0.0.1:3128.
+DEP_VERIFIER_EGRESS_PROXY=http://$GW:3128
 # Must be unreachable from a network container before any network check runs (fail closed).
 # Add the Control Plane, for example "CONTROL_PLANE_IP:443".
-DEP_VERIFIER_EGRESS_CANARIES=["169.254.169.254:80","169.254.1.2:22","1.1.1.1:443","10.0.0.1:22","192.168.0.1:22"]
+DEP_VERIFIER_EGRESS_CANARIES=["$GW:22","169.254.1.2:22","169.254.169.254:80","1.1.1.1:443","10.0.0.1:22","192.168.0.1:22"]
 DEP_VERIFIER_DB_IMAGE=docker.io/pgvector/pgvector:pg16
 DEP_VERIFIER_DB_NAME=photonics_test
 DEP_VERIFIER_DB_URL_SCHEME=postgresql+psycopg
@@ -208,6 +240,11 @@ DEP_PUBLISHER_KNOWN_HOSTS=/var/lib/dep-publisher/.ssh/known_hosts
 DEP_PUBLISHER_VERIFIED_DIR=$VERIFIED
 DEP_PUBLISHER_WORK_DIR=/var/lib/dep-publisher/work
 EOF
+fi
+
+if ! grep -qx "DEP_VERIFIER_EGRESS_PROXY=http://$GW:3128" /etc/dep-verifier/verifier.env; then
+	echo "WARNING: DEP_VERIFIER_EGRESS_PROXY in /etc/dep-verifier/verifier.env is not http://$GW:3128 (the" >&2
+	echo "         gateway address containers reach the proxy at); network checks fail closed until it is." >&2
 fi
 
 # 9. Sandbox egress firewall (table inet dep_sandbox only; the verifier unit requires it). Validated,

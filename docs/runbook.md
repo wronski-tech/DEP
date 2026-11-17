@@ -106,7 +106,14 @@ dispatcher's pinned CLI only needs the runner protocol; keep the runner at or ab
 
 ### 3.2 Verifier, sandbox runtime, egress proxy and publisher
 
+The full, ordered procedure (Hetzner Cloud Firewall first, package and AppArmor checks, read-only
+preflight, then installation and the three checks) is docs/execution-plane.md, section 4. In short:
+
 ```sh
+# Hetzner Cloud Firewall (console): inbound TCP 22 from admin addresses only, nothing else (IPv4 + IPv6)
+sudo apt-get install --no-install-recommends podman crun uidmap passt slirp4netns catatonit fuse-overlayfs \
+  netavark aardvark-dns nftables xfsprogs        # plus uv
+sudo /opt/dep/infrastructure/security/check-podman-compat.sh                                   # must exit 0
 sudo /opt/dep/infrastructure/security/setup-sandbox-fs.sh --device /dev/sdb --format --apply   # XFS + quotas
 sudo /opt/dep/infrastructure/verifier/install-verifier.sh --dep-checkout /opt/dep
 ```
@@ -126,10 +133,14 @@ enables (does not start) `dep-verifier`, `dep-publisher` and `dep-egress`.
    `DEP_PUBLISHER_FORK_REPOSITORY`, `DEP_PUBLISHER_FORK_PUSH_URL`); set `DEP_EGRESS_DENY_NETWORKS` in
    `/etc/dep-egress/egress.env`. Generate both tokens with `openssl rand -hex 32` and set the same values
    on the API (step 4). Every setting is documented in `infrastructure/verifier/examples/`.
-3. `sudo systemctl start dep-egress`, then all three must exit 0:
-   `check-host.sh`, `check-sandbox.sh`, `check-network.sh --control-plane <cx33-ip>:443 --control-plane <cx33-ip>:22`
-   (in `infrastructure/security/`).
-4. `sudo systemctl start dep-verifier dep-publisher`; `journalctl -u dep-verifier -u dep-publisher -f`
+3. Record the AppArmor decision (docs/execution-plane.md, section 10): leave the default `required`
+   (preflight fails; no deployment) or write `DEP_APPARMOR_POLICY=accept-unconfined` to
+   `/etc/dep-verifier/host-policy.env` after the risk is accepted.
+4. `sudo systemctl start dep-egress` (it listens on 127.0.0.1:3128 only), then all must pass:
+   `check-host.sh` (exit 0; 3 means a critical control was not tested), `check-sandbox.sh`,
+   `check-network.sh --control-plane <cx33-ip>:443 --control-plane <cx33-ip>:22` (`RESULT: PASS`;
+   `INCONCLUSIVE` is not a pass) (in `infrastructure/security/`).
+5. `sudo systemctl start dep-verifier dep-publisher`; `journalctl -u dep-verifier -u dep-publisher -f`
    shows `verifier started` and `publisher started`.
 
 ## 4. Control plane on hetzner-cx33-helsinki (Coolify)

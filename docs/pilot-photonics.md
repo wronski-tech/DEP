@@ -167,6 +167,13 @@ XFS project quota (docs/execution-plane.md). Result: **passed**, 11/11, about 7 
 directory 1547 MiB. The proxy logged only `pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org`,
 `fonts.googleapis.com` and `fonts.gstatic.com`.
 
+### Third run: proxy on loopback (2026-11-17, Amp orb, Phase 2.5)
+
+Same commit and layout, after the egress proxy moved to `127.0.0.1:3128` and containers reach it at the
+default gateway through pasta's `--map-gw`: **passed**, 11/11, 416 s, through the installed
+`dep-verifier.service`. Proxy log: `files.pythonhosted.org`, `registry.npmjs.org`, `fonts.googleapis.com`,
+`fonts.gstatic.com`, all allowed; nothing refused. Proxy peak memory 48 MiB, Podman API service 76 MiB.
+
 ### Resources
 
 cx23 (2 vCPU, about 3.7 GiB, shared with staging) is **not sufficient**: the agent (up to 2 GiB) and a
@@ -192,7 +199,11 @@ Execution host (dedicated, docs/execution-plane.md, section 4):
 - [ ] Provision the server (4 vCPU / 8 GiB, Ubuntu 24.04) and a volume for `/srv/dep-sandbox`.
 - [ ] `setup-sandbox-fs.sh`, `install-runner.sh --clone …`, `install-verifier.sh --dep-checkout /opt/dep`.
 - [ ] Fill the env files (tokens, fork, Control Plane address in the canaries and the proxy deny list).
-- [ ] `check-host.sh`, `check-sandbox.sh`, `check-network.sh --control-plane …` all exit 0.
+- [ ] Hetzner Cloud Firewall: inbound SSH from admin addresses only (the egress proxy port 3128 must never be
+      reachable; the host also blocks it).
+- [ ] Record the AppArmor policy decision (docs/execution-plane.md, section 10).
+- [ ] `check-podman-compat.sh` and `check-host.sh` exit 0; `check-sandbox.sh` and `check-network.sh
+      --control-plane …` print `RESULT: PASS`.
 - [ ] Run one verification of a documentation-only commit and compare durations and memory with the tables
       above.
 
@@ -237,8 +248,10 @@ Expected: status `succeeded`, outcome `no_changes`, no verification row, no bran
 - Fork, deploy keys, GitHub App installations and verifier/publisher tokens do not exist yet (admin
   actions above).
 - The dedicated execution host does not exist yet; cx23 is too small (measured above).
-- Rootless Podman, cgroup delegation, the firewall, seccomp profile and quotas are orb-tested only; the
-  three checks must pass on the real Ubuntu 24.04 host. AppArmor confinement of containers is not
-  available with rootless Podman (decision needed, docs/execution-plane.md, section 10).
+- Rootless Podman, cgroup delegation, the firewall, seccomp profile and quotas are orb-tested only;
+  Ubuntu 24.04's packages were exercised in a container (Phase 2.5), not on a host. The checks must pass
+  on the real Ubuntu 24.04 host; Podman 4.9's internal network for the test database is not validated
+  yet. AppArmor confinement of containers is not available with rootless Podman (decision needed,
+  docs/execution-plane.md, section 10).
 - Fork pushes and PRs are verified only against local git remotes and a mocked GitHub API.
 - No branch protection on `main` without a paid plan.

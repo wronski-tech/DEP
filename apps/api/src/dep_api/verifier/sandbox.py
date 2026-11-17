@@ -15,6 +15,7 @@ dep-sandbox's network is restricted by the host firewall (docs/execution-plane.m
 import asyncio
 import json
 import os
+import re
 import secrets
 import signal
 from collections.abc import Sequence
@@ -23,6 +24,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 LABEL = "dep.verifier=1"
+# Oldest Podman the sandbox was validated with: 4.9.3 is what Ubuntu 24.04 ships.
+MIN_PODMAN = (4, 9)
 
 
 class SandboxError(Exception):
@@ -147,6 +150,33 @@ class ContainerRuntime:
         if check and code != 0:
             raise SandboxError(f"{self.binary} {args[0]} failed ({code}): {err.decode(errors='replace')[-400:]}")
         return code, out.decode(errors="replace"), err.decode(errors="replace")
+
+    async def check_compat(self) -> str:
+        """Podman only: refuse to start on a container engine the sandbox's security properties were not
+        verified with (docs/execution-plane.md, "Compatibility"). Returns a one-line summary."""
+        _, out, _ = await self._cli("info", "--format", "json")
+        try:
+            info = json.loads(out)
+            host, version = info["host"], str(info["version"]["Version"])
+        except (ValueError, KeyError, TypeError):
+            raise SandboxError("podman info returned no usable data") from None
+        problems = []
+        numbers = tuple(int(p) for p in re.findall(r"\d+", version)[:2])
+        if len(numbers) < 2 or numbers < MIN_PODMAN:
+            problems.append(f"Podman {version} is older than {'.'.join(map(str, MIN_PODMAN))}")
+        checks = {
+            "rootless": (host.get("security", {}).get("rootless"), True),
+            "seccomp": (host.get("security", {}).get("seccompEnabled"), True),
+            "OCI runtime": ((host.get("ociRuntime") or {}).get("name"), "crun"),
+            "network backend": (host.get("networkBackend"), "netavark"),
+            "cgroup version": (host.get("cgroupVersion"), "v2"),
+        }
+        for what, (got, want) in checks.items():
+            if got != want:
+                problems.append(f"{what} is {got!r}, need {want!r}")
+        if problems:
+            raise SandboxError("unsupported container engine: " + "; ".join(problems))
+        return f"podman {version}, crun, netavark, cgroup v2, rootless"
 
     def create_args(self, spec: RunSpec, name: str) -> list[str]:
         lim = spec.limits

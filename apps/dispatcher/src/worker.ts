@@ -40,12 +40,14 @@ interface ProjectRow {
 	agent_rules: string[]
 	allowed_modes: string[]
 	enabled: boolean
+	/** Amp only commits; the DEP verifier tests the commit and the DEP publisher pushes it. */
+	verification_required: boolean
 }
 
 type AbortReason = 'cancel' | 'lost' | 'timeout' | 'shutdown' | 'thread_mismatch'
 
 interface Final {
-	status: 'succeeded' | 'failed' | 'cancelled'
+	status: 'succeeded' | 'failed' | 'cancelled' | 'verifying'
 	stage: string
 	error?: { code: string; message: string } | undefined
 	result?: Record<string, unknown> | undefined
@@ -240,6 +242,7 @@ export class Dispatcher {
 			branch,
 			test_instruction: testInstruction(project),
 			project_rules: projectRules(project),
+			...publishVars(project, branch, project.default_branch),
 		}
 		const prompt =
 			task.kind === 'start'
@@ -341,7 +344,7 @@ export class Dispatcher {
 			// stale, the next dispatcher adopts it and runs the stop handshake (recoverStale).
 			log.warn('shutting down during an Amp run; the task will be recovered after restart', ctx)
 		} else if (result) {
-			await this.finish(task, this.evaluate(task, branch, result))
+			await this.finish(task, this.evaluate(task, project, branch, result))
 		} else if (runError && !started) {
 			await this.retryOrFail(task, { code: 'amp_start_failed', message: redact(errorMessage(runError)).slice(0, 2000) })
 		} else {
@@ -350,7 +353,7 @@ export class Dispatcher {
 		}
 	}
 
-	private evaluate(task: TaskRow, branch: string, result: Extract<StreamMessage, { type: 'result' }>): Final {
+	private evaluate(task: TaskRow, project: ProjectRow, branch: string, result: Extract<StreamMessage, { type: 'result' }>): Final {
 		const base = { duration_ms: result.duration_ms, num_turns: result.num_turns }
 		if (result.is_error) {
 			return { status: 'failed', stage: 'failed', result: base, error: { code: 'amp_error', message: redact(result.error).slice(0, 2000) }, ...prSkip(task) }
@@ -364,6 +367,16 @@ export class Dispatcher {
 		const fields = { ...base, report, outcome: r.outcome, summary: r.summary, tests: r.tests }
 		if (r.outcome === 'failed' || r.outcome === 'blocked') {
 			return { status: 'failed', stage: r.outcome, result: fields, error: { code: `agent_${r.outcome}`, message: r.summary.slice(0, 2000) }, ...prSkip(task) }
+		}
+		const expected = project.verification_required ? 'changes_committed' : 'changes_pushed'
+		const unexpected = project.verification_required ? 'changes_pushed' : 'changes_committed'
+		if (r.outcome === unexpected) {
+			return { status: 'failed', stage: 'failed', result: fields, error: { code: 'invalid_result', message: `this project expects ${expected}, not ${unexpected}` }, ...prSkip(task) }
+		}
+		if (r.outcome === 'changes_committed') {
+			// The agent's own test report is kept for the reviewer but decides nothing: the task stays
+			// 'verifying' until the DEP verifier has tested this exact commit and the publisher pushed it.
+			return { status: 'verifying', stage: 'verification_pending', result: fields, branch: r.branch, commitSha: r.commit_sha }
 		}
 		let prStatus: Final['prStatus'] = 'not_requested'
 		let prNote: string | null = null
@@ -478,14 +491,27 @@ export class Dispatcher {
 		this.deps.log.warn('task will be retried', { task_id: task.id, code: error.code, delay_seconds: delay })
 	}
 
-	/** Writes the final state, but only while this worker still owns the task. */
+	/**
+	 * Writes the final state, but only while this worker still owns the task. A task that moves to
+	 * 'verifying' gets its verification request in the same statement, so it can never wait for a
+	 * verification that does not exist.
+	 */
 	private async finish(task: TaskRow, final: Final): Promise<void> {
-		const { rowCount } = await this.deps.pool.query(
-			`UPDATE tasks SET status = $3, stage = $4, error = $5, result = COALESCE($6, result),
-				branch = COALESCE($7, branch), commit_sha = COALESCE($8, commit_sha),
-				pr_status = COALESCE($9, pr_status), claimed_by = NULL, heartbeat_at = NULL,
-				finished_at = now(), updated_at = now()
-			WHERE id = $1 AND claimed_by = $2 AND status IN ('running', 'cancelling')`,
+		const { rows } = await this.deps.pool.query<{ updated: string; verification_id: string | null }>(
+			`WITH updated AS (
+				UPDATE tasks SET status = $3, stage = $4, error = $5, result = COALESCE($6, result),
+					branch = COALESCE($7, branch), commit_sha = COALESCE($8, commit_sha),
+					pr_status = COALESCE($9, pr_status), claimed_by = NULL, heartbeat_at = NULL,
+					finished_at = CASE WHEN $3 = 'verifying' THEN NULL ELSE now() END, updated_at = now()
+				WHERE id = $1 AND claimed_by = $2 AND status IN ('running', 'cancelling')
+				RETURNING id, project_id, status, branch, commit_sha
+			), requested AS (
+				INSERT INTO task_verifications (task_id, project_id, repository, branch, commit_sha)
+				SELECT u.id, u.project_id, p.repo_owner || '/' || p.repo_name, u.branch, u.commit_sha
+				FROM updated u JOIN projects p ON p.id = u.project_id WHERE u.status = 'verifying'
+				RETURNING id
+			)
+			SELECT (SELECT count(*) FROM updated) AS updated, (SELECT id FROM requested) AS verification_id`,
 			[
 				task.id,
 				this.deps.config.workerId,
@@ -498,11 +524,15 @@ export class Dispatcher {
 				final.prStatus ?? null,
 			],
 		)
-		if (!rowCount) {
+		if (!Number(rows[0]?.updated)) {
 			this.deps.log.warn('task finished after losing ownership; result not written', { task_id: task.id })
 			return
 		}
 		await this.event(task.id, `task.${final.status}`, { stage: final.stage, ...(final.error ? { error: final.error } : {}) })
+		const verificationId = rows[0]?.verification_id
+		if (verificationId) {
+			await this.event(task.id, 'verification.requested', { verification_id: verificationId, commit_sha: final.commitSha, project_id: task.project_id })
+		}
 		this.deps.log.info('task finished', { task_id: task.id, status: final.status, stage: final.stage, code: final.error?.code })
 	}
 
@@ -554,6 +584,22 @@ export function projectRules(project: Pick<ProjectRow, 'protected_paths' | 'agen
 		)
 	}
 	return lines.length > 0 ? lines.join('\n') : '- None beyond the rules above.'
+}
+
+/** Prompt wording for how the agent hands over its work: push itself, or only commit for the verifier. */
+export function publishVars(project: Pick<ProjectRow, 'verification_required'>, branch: string, defaultBranch: string): Record<string, string> {
+	if (project.verification_required) {
+		return {
+			commit_step: `If you changed files, commit them on \`${branch}\` with a descriptive message. Do not push: this workspace has no push access, and DEP tests your commit independently and publishes it.`,
+			push_rule: `Never run \`git push\`, and never move \`${branch}\` to a commit you did not make in this task.`,
+			changes_outcome: 'changes_committed',
+		}
+	}
+	return {
+		commit_step: `If you changed files, commit them with a descriptive message and run \`git push -u origin ${branch}\`.`,
+		push_rule: `Push only the branch \`${branch}\`. Never push to \`${defaultBranch}\` or any other branch.`,
+		changes_outcome: 'changes_pushed',
+	}
 }
 
 /** A requested pull request is skipped when the task did not succeed; the reason is in `error`. */

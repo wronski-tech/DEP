@@ -15,7 +15,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import text
 
 from dep_api.github import GitHubApp
-from dep_api.pull_requests import process_next, protected_matches
+from dep_api.policy import protected_matches
+from dep_api.pull_requests import process_next
 
 pytestmark = pytest.mark.anyio
 
@@ -120,16 +121,20 @@ class FakeGitHub:
 
 @pytest.fixture(autouse=True)
 async def photonics_fork(db: Any) -> AsyncIterator[None]:
-    await _set_project(db, fork_owner="dep-bot", fork_repo_name="photonics", fork_required=True, enabled=True)
+    # These tests cover the GitHub side; the verification gate has its own tests at the end.
+    await _set_project(db, fork_owner="dep-bot", fork_repo_name="photonics", fork_required=True, enabled=True,
+                       verification_required=False)
     yield
-    await _set_project(db, fork_owner=None, fork_repo_name=None, fork_required=True, enabled=True)
+    await _set_project(db, fork_owner=None, fork_repo_name=None, fork_required=True, enabled=True,
+                       verification_required=True)
 
 
-async def _set_project(db: Any, **values: Any) -> None:
+async def _set_project(db: Any, verification_required: bool = False, **values: Any) -> None:
     async with db.begin() as conn:
         await conn.execute(text("UPDATE projects SET fork_owner = :fork_owner, fork_repo_name = :fork_repo_name, "
-                                "fork_required = :fork_required, enabled = :enabled WHERE slug = 'photonics'"),
-                           values)
+                                "fork_required = :fork_required, enabled = :enabled, "
+                                "verification_required = :verification_required WHERE slug = 'photonics'"),
+                           {**values, "verification_required": verification_required})
 
 
 async def _pending_task(db: Any, *, branch_for_self: bool = True) -> str:

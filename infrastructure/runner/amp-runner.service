@@ -13,7 +13,7 @@ Group=amp-runner
 WorkingDirectory=/srv/amp-workspaces/photonics
 # AMP_API_KEY: a dedicated, revocable Amp access token for this runner (not the dispatcher's).
 # The file is root:amp-runner 0640. Threads on the runner inherit this environment; see docs/security.md.
-# It also holds DATABASE_URL and TEST_DATABASE_URL for the isolated Photonics test database, and nothing else
+# It may also hold DATABASE_URL and TEST_DATABASE_URL for an isolated test database, and nothing else
 # (no production credentials, no OPENAI_API_KEY / EODHD_API_TOKEN / EPO_OPS_* / OPENALEX_API_KEY).
 EnvironmentFile=/etc/amp-runner/runner.env
 Environment=HOME=/var/lib/amp-runner
@@ -31,6 +31,9 @@ PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/amp-runner /srv/amp-workspaces
+# The verifier's and publisher's state, keys and tokens do not exist for the agent (in addition to
+# their 0700/0640 file permissions).
+InaccessiblePaths=-/var/lib/dep-verifier -/var/lib/dep-publisher -/etc/dep-verifier -/etc/dep-publisher -/srv/dep-verified
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

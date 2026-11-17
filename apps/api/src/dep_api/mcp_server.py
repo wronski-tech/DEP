@@ -26,7 +26,9 @@ IdempotencyKey = Annotated[
 INSTRUCTIONS = """\
 DEP runs Amp, an autonomous coding agent, on a remote runner against registered projects.
 Start work with start_amp_task, then poll get_task_status until the status is succeeded, failed,
-or cancelled, and read get_task_result. Review the result independently; send follow-ups or review
+or cancelled, and read get_task_result. For projects with verification_required, Amp only commits;
+the task stays 'verifying' while DEP tests the exact commit in a sandbox and publishes it, and
+get_task_verification shows the recorded check results. Review the result independently; send follow-ups or review
 findings to the same Amp thread with continue_amp_thread. DEP never merges to main or deploys.
 """
 
@@ -100,6 +102,14 @@ def build_mcp(service: TaskService) -> MCPServer:
             )
         )
 
+    @mcp.tool(
+        description="Independent verification of a task's commit: status, the exact commit and policy hash, and the "
+        "recorded result of every configured check (exit code, timeout, output tail), plus whether the verified "
+        "commit was published to the fork. Read-only: verification results are set only by the DEP verifier."
+    )
+    async def get_task_verification(task_id: TaskId) -> dict[str, Any]:
+        return await call(service.get_verification(task_id))
+
     @mcp.tool(description="Execution history of a task, oldest first. Page with after_seq.")
     async def list_task_events(
         task_id: TaskId,
@@ -109,7 +119,8 @@ def build_mcp(service: TaskService) -> MCPServer:
         return await call(service.list_events(task_id, after_seq, limit))
 
     @mcp.tool(
-        description="Cancel a queued or running task. A queued task is cancelled at once. A running task becomes "
+        description="Cancel a queued, running or verifying task. A queued or verifying task is cancelled at once "
+        "(a verifying task's open verification is invalidated and nothing more is published). A running task becomes "
         "'cancelling': DEP stops following the run and asks Amp to stop, and marks it 'cancelled' once the runner "
         "confirms the turn ended (that can take as long as the command Amp is running)."
     )

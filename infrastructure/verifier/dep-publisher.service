@@ -1,0 +1,42 @@
+# DEP publisher: pushes verified commits to the fork. The only process with the fork write key.
+[Unit]
+Description=DEP publisher (push verified commits to the fork)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dep-publisher
+Group=dep-publisher
+EnvironmentFile=/etc/dep-publisher/publisher.env
+Environment=HOME=/var/lib/dep-publisher
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=/var/lib/dep-publisher
+ExecStart=@DEP_CHECKOUT@/apps/api/.venv/bin/python -m dep_api.publisher
+Restart=on-failure
+RestartSec=15
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/dep-publisher
+ReadOnlyPaths=/srv/dep-verified
+InaccessiblePaths=-/var/lib/dep-verifier -/etc/dep-verifier -/etc/amp-runner -/var/lib/amp-runner -/srv/amp-workspaces
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=@system-service
+UMask=0077
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

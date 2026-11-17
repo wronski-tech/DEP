@@ -11,12 +11,13 @@ reuses) a pull request. Repository identity comes only from the project row, nev
 - the branch is the task's own `dep/task-<root task id>` and its head is the reported commit;
 - the complete changed-file list (GitHub compare, base...fork_owner:branch) is non-empty, has fewer
   than GitHub's 300-file cap, and touches no protected path (including the old name of a renamed file);
+- for projects with verification_required, the DEP publisher pushed exactly this commit after a passed
+  verification (task_publications); the agent's own test report is never enough;
 - an existing pull request is reused only when its head repository, head branch, base repository and
   base branch all match and it is open; its paginated file list is checked again.
 """
 
 import asyncio
-import fnmatch
 import json
 import logging
 from typing import Any
@@ -25,6 +26,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from dep_api.github import COMPARE_FILE_LIMIT, GitHubApp, GitHubError, PullRequest
+from dep_api.policy import protected_matches
 
 log = logging.getLogger("dep.pull_requests")
 
@@ -54,7 +56,10 @@ async def process_next(engine: AsyncEngine, github: GitHubApp, fork_github: GitH
             await conn.execute(
                 text(
                     "SELECT p.slug, p.enabled, p.repo_owner, p.repo_name, p.default_branch, p.protected_paths, "
-                    "  p.fork_owner, p.fork_repo_name, p.fork_required, th.amp_thread_id, "
+                    "  p.fork_owner, p.fork_repo_name, p.fork_required, p.verification_required, th.amp_thread_id, "
+                    "  EXISTS (SELECT 1 FROM task_publications pub JOIN task_verifications v ON v.id = pub.verification_id "
+                    "    WHERE pub.task_id = t.id AND pub.commit_sha = t.commit_sha AND pub.status = 'published' "
+                    "    AND v.status = 'passed') AS published, "
                     "  COALESCE(root.title, t.title) AS root_title "
                     "FROM tasks t JOIN projects p ON p.id = t.project_id "
                     "LEFT JOIN agent_threads th ON th.id = t.agent_thread_id "
@@ -63,11 +68,21 @@ async def process_next(engine: AsyncEngine, github: GitHubApp, fork_github: GitH
                 {"id": task.id},
             )
         ).one()
+        checks = list(
+            await conn.execute(
+                text(
+                    "SELECT v.id AS verification_id, v.policy_hash, s.command, s.status, s.duration_ms "
+                    "FROM task_verifications v JOIN task_verification_steps s ON s.verification_id = v.id "
+                    "WHERE v.task_id = :id AND v.commit_sha = :sha AND v.status = 'passed' ORDER BY s.position"
+                ),
+                {"id": task.id, "sha": task.commit_sha},
+            )
+        )
 
     result: dict[str, Any] = dict(task.result or {})
     event_base = {"branch": task.branch, "commit_sha": task.commit_sha}
     try:
-        pr, reused = await _open_pull_request(github, fork_github or github, task, project, result)
+        pr, reused = await _open_pull_request(github, fork_github or github, task, project, result, checks)
     except GitHubError as exc:
         attempts = int(result.get("pr_attempts", 0)) + 1
         result["pr_attempts"] = attempts
@@ -89,7 +104,8 @@ def _fail(message: str) -> GitHubError:
 
 
 async def _open_pull_request(
-    github: GitHubApp, fork_github: GitHubApp, task: Any, project: Any, result: dict[str, Any]
+    github: GitHubApp, fork_github: GitHubApp, task: Any, project: Any, result: dict[str, Any],
+    checks: list[Any],
 ) -> tuple[PullRequest, bool]:
     owner, repo, base = project.repo_owner, project.repo_name, project.default_branch
     upstream_name = f"{owner}/{repo}"
@@ -108,6 +124,8 @@ async def _open_pull_request(
     expected_branch = f"dep/task-{task.parent_task_id or task.id}"
     if task.branch != expected_branch or not task.commit_sha:
         raise _fail(f"task branch must be {expected_branch} with a commit SHA")
+    if project.verification_required and not project.published:
+        raise _fail("the commit was not independently verified and published by DEP; not opening a PR")
 
     upstream = await github.repository(owner, repo)
     if not _same(upstream.full_name, upstream_name):
@@ -149,7 +167,7 @@ async def _open_pull_request(
         raise _fail(f"pull request #{matching[0].number} for {task.branch} was closed; not opening another")
     pr = await github.create_pull_request(
         owner, repo, head=head_spec, base=base, title=f"[DEP] {project.root_title}"[:250],
-        body=_body(task, project, result),
+        body=_body(task, project, result, checks),
     )
     return pr, False
 
@@ -165,30 +183,21 @@ def _check_protected(paths: list[str], patterns: list[str]) -> None:
         raise _fail(f"branch changes protected paths: {', '.join(hits)}; not opening a PR")
 
 
-def protected_matches(paths: list[str], patterns: list[str]) -> list[str]:
-    """Paths that match a protected pattern: "dir/" covers the directory, anything else is a glob
-    on the full path (fnmatch, so "*" also crosses "/", which errs on the protective side)."""
-    hits = []
-    for path in paths:
-        for pattern in patterns:
-            if path.startswith(pattern) if pattern.endswith("/") else fnmatch.fnmatchcase(path, pattern):
-                hits.append(path)
-                break
-    return sorted(set(hits))
-
-
-def _body(task: Any, project: Any, result: dict[str, Any]) -> str:
-    tests = result.get("tests") or {}
-    lines = [
-        result.get("summary") or "Changes prepared by Amp through DEP.",
-        "",
-        "### Tests (as reported by Amp; not independently verified by DEP)",
-        f"- Command: `{tests.get('command', 'not reported')}`",
-        f"- Passed: {tests.get('passed', 'not reported')}",
-        f"- Summary: {tests.get('summary', 'not reported')}",
-        "",
-        f"DEP task: `{task.id}`",
-    ]
+def _body(task: Any, project: Any, result: dict[str, Any], checks: list[Any]) -> str:
+    lines = [result.get("summary") or "Changes prepared by Amp through DEP.", ""]
+    if checks:
+        lines.append(f"### Checks run by the DEP verifier on `{task.commit_sha}`")
+        lines += [f"- `{c.command}`: {c.status} ({(c.duration_ms or 0) / 1000:.1f} s)" for c in checks]
+        lines += ["", f"Verification `{checks[0].verification_id}`, policy `{checks[0].policy_hash[:12]}`."]
+    else:
+        tests = result.get("tests") or {}
+        lines += [
+            "### Tests (as reported by Amp; not independently verified by DEP)",
+            f"- Command: `{tests.get('command', 'not reported')}`",
+            f"- Passed: {tests.get('passed', 'not reported')}",
+            f"- Summary: {tests.get('summary', 'not reported')}",
+        ]
+    lines += ["", f"DEP task: `{task.id}`"]
     if project.amp_thread_id:
         lines.append(f"Amp thread: https://ampcode.com/threads/{project.amp_thread_id}")
     lines.append("\n_Opened by DEP. Review before merging; DEP never merges._")

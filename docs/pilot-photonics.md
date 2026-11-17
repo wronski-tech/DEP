@@ -17,7 +17,8 @@ acceptance task. None of the infrastructure steps below have been executed.
 | Checks | optional single `test_command` | 11 ordered `test_commands` (below); `test_command` NULL |
 | Protected paths | none | 7 paths (below) |
 | Agent rules | none | 6 rules in every task prompt |
-| Push target | the repository itself (write deploy key) | a dedicated fork (`DEP_PHOTONICS_FORK_REPOSITORY`, not set yet); upstream key is read-only |
+| Push target | the repository itself (write deploy key) | a dedicated fork (`DEP_PHOTONICS_FORK_REPOSITORY`, not set yet), pushed only by `dep-publisher` after a passed verification; the agent cannot push |
+| Verification | none (agent-reported tests) | `verification_required=true`: the DEP verifier runs the 11 checks itself in a sandbox |
 | Pull requests | `head=branch` in the same repository | `head=FORK_OWNER:branch` into the upstream; refused while no fork is configured (`fork_required`) |
 
 Sources: `database/seeds/0001_photonics.sql` (project policy), `database/migrations/0002_project_policy.sql`
@@ -27,21 +28,23 @@ allowlist), `apps/api/src/dep_api/config.py` (settings), `infrastructure/runner/
 
 ### Checks
 
-Run in order from the repository root, each as its own command. Amp is told to run all of them and to
-report `tests_failed` when one fails; DEP opens a PR only for `tests_passed` (or `not_applicable`).
+Run in order from the repository root, each as its own command, by the DEP verifier in a fresh sandbox
+for the exact commit (see "Verification" below). The agent is also told to run them, but its report
+decides nothing: publication and the PR depend only on the verifier's result. Network access is allowed
+only for the three commands in `network_test_commands` (marked † below); the others run without it.
 
 ```
-cd backend && uv sync --frozen
+cd backend && uv sync --frozen                                  †
 cd backend && uv run ruff check .
 cd backend && uv run ruff format --check .
 cd backend && uv run mypy app
 cd backend && uv run alembic upgrade head
 cd backend && uv run alembic check
 cd backend && COVERAGE_CORE=sysmon uv run pytest -q --cov
-cd frontend && pnpm install --frozen-lockfile
+cd frontend && pnpm install --frozen-lockfile                   †
 cd frontend && pnpm lint
 cd frontend && pnpm test
-cd frontend && pnpm build
+cd frontend && pnpm build                                       †
 ```
 
 They mirror Photonics' `AGENTS.md`, `README.md` and `.github/workflows/ci.yml` at commit `2890791`. They were
@@ -64,107 +67,114 @@ backend/app/seed/data/*.json
 A pattern ending in `/` matches everything below that directory; other patterns are shell globs
 (`fnmatch`, where `*` also crosses `/`).
 
-## Enforced and advisory protections
+## Verification
 
-Enforced by code or infrastructure (cannot be bypassed by the agent):
-
-- **The API verifies everything on GitHub before it opens a PR** (`apps/api/src/dep_api/pull_requests.py`).
-  Repository identity comes only from the project row, never from an MCP caller. Checks, in order:
-  project enabled; fork configured when `fork_required`; branch is the task's own `dep/task-<root id>`;
-  the upstream resolves to exactly `wronski-tech/photonics` and its default branch is the configured
-  `main`; the fork is a fork whose parent is exactly that upstream; the branch exists on the fork and its
-  head is the reported commit; the cross-fork compare `main...FORK_OWNER:branch` is complete and non-empty.
-- **Protected paths block the PR.** Every changed file, and the old name of every renamed file, is matched
-  against the protected paths (added, modified, deleted, renamed onto or away from a protected path). A
-  compare response listing 300 or more files (GitHub's cap, the list may be truncated), or missing fields
-  (for example a rename without its old name), is treated as unverifiable and refused. The task keeps its
-  result and branch; `pr_status` becomes `failed` with a `pr_note`. There is no per-task override.
-- **No duplicate PRs.** Before creating a PR the API lists the upstream's PRs for `FORK_OWNER:branch` in any
-  state. An open PR is reused only when its head repository, head branch, base repository and base branch
-  all match; its paginated file list is checked again (and must add up to its `changed_files`). PRs from
-  other forks, to other bases, or from deleted forks are ignored. If only a matching closed PR exists, DEP
-  refuses rather than opening a second one. The PR URL and number are stored on the task.
-- **Runner and workspace allowlist.** The dispatcher starts threads only on `dep-photonics-cx23` with
-  `/srv/amp-workspaces/photonics` (`config/execution-policy.json`); the old CookieOnce runner is rejected.
-- **Only the photonics project is active.** Tasks for unknown or disabled projects are rejected.
-- **Upstream is read-only for the runner** (after setup): its deploy key on `wronski-tech/photonics` has no
-  write access, so nothing on cx23 can push to the upstream, including `main`. The GitHub App key exists
-  only on the API.
-- **Existing DEP controls:** DEP never merges or deploys; a result is accepted only for the task's own
-  branch and a full SHA.
-
-Advisory (the agent is instructed, but nothing technically stops it on the runner):
-
-- **Test results.** DEP still trusts the test outcome Amp reports; PR bodies say so. Independent
-  verification is not implemented (see below).
-- **Pushing to the fork.** The agent holds the fork write key, so it decides what and when to push. The
-  protected-path check therefore happens only before the PR, not before the push.
-- The six agent rules: allowed task types, AGENTS.md data rules, no deploy or production compose, no
-  production database, no ingestion CLI or external data APIs, no API keys and no auth changes.
-- Stopping with `blocked` before touching a protected path (the PR check above still enforces the result).
-- The runner `pre-push` hook (only `dep/task-*`, fast-forward); `--no-verify` bypasses it.
-- The isolated test database: the runner only has the test DB URLs; no production URL exists on cx23, but
-  the agent can reach the network.
-
-Not available: GitHub rulesets and branch protection for private repositories need GitHub Pro or a paid
-organization plan (the API returned 403 on the current plan). The read-only upstream key replaces them for
-the runner; human pushes to `main` stay unprotected.
-
-## Fork workflow
+Task lifecycle for Photonics (details in docs/architecture.md, "Verification and publication"):
 
 ```
-wronski-tech/photonics (upstream) --read-only deploy key--> runner clone on cx23 (amp-runner)
-runner clone --fork write deploy key, git push origin dep/task-*--> FORK_OWNER/photonics
-API (GitHub App, installations on upstream and fork) --verifies, then POST /pulls head=FORK_OWNER:dep/task-*--> upstream main
+agent (amp-runner) commits locally on dep/task-<id>, reports outcome changes_committed + SHA
+  -> task 'verifying', task_verifications row 'pending' (policy snapshot + sha256 policy hash)
+dep-verifier claims it, exports the branch from the agent workspace as a git bundle (inside a container)
+  -> own repository: tip == SHA, merge-base with upstream main, protected paths, no submodules, non-empty diff
+  -> fresh sandbox per command, 11 checks in order, ephemeral pgvector database on an internal network
+  -> reports passed / failed / timed_out / blocked with per-check exit code, duration, capped output
+API re-checks task, project, branch, SHA and policy hash; passed -> publication 'pending'
+dep-publisher re-checks the bundle (SHA, base, protected paths), pushes that SHA to the fork (no force),
+  confirms with ls-remote -> publication 'published', task 'succeeded'
+PR worker opens the PR only for a published, passed verification of the task's commit
 ```
 
-The runner clones and fetches the upstream with a read-only key and pushes task branches to a dedicated
-fork with a separate write key (GitHub requires one key per repository; SSH aliases
-`github-photonics-upstream` and `github-photonics-fork` select them). Without a fork, `origin`'s push URL is
-`DISABLED-no-fork-configured` and every push fails.
+A change to the project's checks, network list or protected paths changes the policy hash and
+invalidates open verifications. A failed, timed-out or blocked verification fails the task
+(`verification_failed`, `verification_timed_out`, `verification_blocked`); nothing is pushed. A failed push
+fails it with `publication_failed`.
 
-The API acts through two installations of the same GitHub App: `DEP_GITHUB_APP_INSTALLATION_ID` on the
-upstream's account (repository metadata, compare, PR list and creation) and
-`DEP_GITHUB_APP_FORK_INSTALLATION_ID` on the fork's account (fork metadata and branch head). A fork always
-belongs to another account than its parent, so the second installation is needed in practice; it defaults
-to the first. Set `DEP_PHOTONICS_FORK_REPOSITORY=FORK_OWNER/photonics` and rerun the seed to enable PRs.
+Enforced by code or infrastructure:
 
-Retries: GitHub 5xx, timeouts and rate limits (429, or 403 with `x-ratelimit-remaining: 0` or
-`retry-after`) leave the PR `pending` and are retried up to 5 times on later polls; 401 (authorization),
-other 4xx, and every failed check end in `pr_status=failed` with the reason in `pr_note`. Events:
-`pr.created`, `pr.reused`, `pr.retry`, `pr.failed`, each with the branch and commit SHA.
+- **Test results come from the verifier**, not from Amp. The verifier never runs repository code itself
+  and never runs git on the agent's repository outside a container; every check runs as UID 10001 with
+  no capabilities, read-only root, no keys or tokens, CPU, memory and PID limits (docs/security.md).
+- **The agent cannot push.** Its only key is the upstream read-only deploy key, its push URL is
+  `DISABLED-the-dep-publisher-pushes`, and the fork key belongs to `dep-publisher`, hidden from the runner
+  unit. The publisher pushes only to the fork it is configured for, never to the upstream.
+- **Protected paths are checked three times**: by the verifier before running anything, by the publisher
+  before pushing, and by the API on GitHub's diff before the PR (below).
+- **The API verifies everything on GitHub before it opens a PR** (`apps/api/src/dep_api/pull_requests.py`):
+  project enabled; fork configured; branch is the task's own `dep/task-<root id>`; upstream resolves to
+  exactly `wronski-tech/photonics` with default branch `main`; the fork's parent is that upstream; the
+  branch head on the fork is the verified commit; the compare `main...FORK_OWNER:branch` is complete,
+  non-empty and free of protected paths (300 or more files, or missing fields, is refused). Open PRs are
+  reused only when head and base match exactly; a matching closed PR blocks a new one.
+- **Runner and workspace allowlist**: threads only on `dep-photonics-cx23` with
+  `/srv/amp-workspaces/photonics` (`config/execution-policy.json`). Only the `photonics` project is active.
+- DEP never merges or deploys.
 
-Tested only against a mocked GitHub API (`tests/api/test_pull_requests.py`). Not yet confirmed against
-real GitHub: cross-fork compare and PR creation for a private fork through installation tokens, the
-`parent` field for a private fork, and pagination links of the PR files API.
+Advisory or not covered:
 
-## Not implemented: independent test verification and pre-push enforcement (decision needed)
+- The six agent rules (task types, AGENTS.md data rules, no deploy, no production database, no ingestion
+  or external APIs, no auth changes) are instructions. The verifier checks the result's paths and tests,
+  not intent: a change that passes the checks and avoids protected paths can still be wrong. Review PRs.
+- The agent itself still has network access and anything `amp-runner` can read on cx23.
+- The three network checks run repository-controlled code with outbound network (no secrets); the host
+  firewall must keep them away from private addresses and the metadata service (runbook 3.2).
+- No branch protection on `main`: GitHub rulesets for private repositories need GitHub Pro or a paid
+  organization plan (the API returned 403). Human pushes to `main` stay unprotected.
 
-The current architecture cannot provide either safely:
+Tested with local repositories, Docker in an Amp orb and a mocked GitHub API. Not yet confirmed: rootless
+Podman, cgroup delegation and the nftables rules on cx23; cross-fork compare and PR creation against real
+GitHub for a private fork.
 
-- The dispatcher runs on cx33 and reaches cx23 only through the Amp SDK. Every command on the runner is
-  run by the agent's own turn (`amp-runner`), so a test result recorded there is still produced by the
-  agent. The SDK stream does carry Bash tool calls and their exit status, but the agent can change
-  git-ignored state first (`.venv`, `node_modules`) and chooses when to run what.
-- The agent holds the fork write key, so a check "before push" can only be a hook or instruction that the
-  agent can bypass (`git push --no-verify`).
+## Real run on Photonics (2026-11-17, Amp orb, Docker)
 
-Proposed design (needs approval; adds one service and two OS users on cx23, no new infrastructure):
+The verifier code (`Verifier.run`, not a test double) ran on a local copy of `wronski-tech/photonics` at
+`2890791` plus a documentation-only commit, with the sandbox image built from
+`infrastructure/verifier/sandbox.Dockerfile`, the seed's 11 checks and protected paths, the default
+limits (sandbox 2 GiB / 1.5 CPU / 512 PIDs, database 1 GiB) and `pgvector/pgvector:pg16`. Host: 4 vCPU,
+7.8 GiB. Result: **passed**, 449 s in total.
 
-1. `amp-runner` (the agent) loses the fork key and only commits locally; its result names the commit.
-2. A `dep-verifier` systemd service on cx23 holds the fork write key and a dedicated DEP verifier token.
-   It polls the DEP API for tasks awaiting verification, fetches the exact commit from the agent's
-   workspace into its own clone, checks `git diff --name-status -z -M` against upstream `main` for
-   protected paths (fail closed on unparsable output), and runs the 11 configured commands one by one
-   as a third user `dep-test` (no keys, no tokens, only the test DB URLs; started through a fixed
-   systemd-run/sudo rule), with per-command timeout, exit code, capped output, and the SHA plus a clean
-   `git status` checked before and after.
-3. Only if everything passes does it push that exact SHA to the fork and report the run; the API stores it
-   (new `task_verifications` and step rows), and the PR worker opens a PR only for a passed verification
-   of the same `commit_sha`. A changed SHA invalidates the run.
+| # | Check | Network | Result | Seconds | Peak memory (MiB) |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `uv sync --frozen` | yes | passed | 2.7 | 99 |
+| 2 | `ruff check .` | no | passed | 0.7 | — |
+| 3 | `ruff format --check .` | no | passed | 0.6 | — |
+| 4 | `mypy app` | no | passed | 12.1 | 406 |
+| 5 | `alembic upgrade head` | no | passed | 3.5 | 50 |
+| 6 | `alembic check` | no | passed | 2.3 | 79 |
+| 7 | `pytest -q --cov` | no | passed: 360 tests, coverage 92.80 % | 353.5 | 257 |
+| 8 | `pnpm install --frozen-lockfile` | yes | passed | 8.9 | 768 |
+| 9 | `pnpm lint` | no | passed | 16.3 | 626 |
+| 10 | `pnpm test` | no | passed | 1.2 | — |
+| 11 | `pnpm build` | yes | passed | 41.9 | 1523 |
+| | ephemeral database (whole run) | | | | 633 |
 
-Until then, keep `create_pull_request=false` for anything but documentation changes and review every
-branch and its CI result by hand.
+"—" means the command ended before the one-second memory sampler saw it. The verifier wrote the verified
+bundle for the publisher (1.5 MB). `pnpm build` needs the network because `next/font/google` in
+`frontend/src/app/layout.tsx` downloads fonts at build time.
+
+An earlier run with a 512 MiB database limit failed in check 7 (342 passed, 18 errors, "the database
+system is not yet accepting connections"): the database files live in tmpfs, which counts against the
+container's memory, and PostgreSQL was restarted at the limit (peak 504 MiB). The default is now 1 GiB, with
+fsync off (the database is deleted after the run).
+
+### Resources on cx23
+
+cx23: 2 vCPU, about 3.7 GiB RAM, shared with the staging apps and the Amp runner (`MemoryMax=2G`).
+Measured verification peak: 1.5 GiB (sandbox, `pnpm build`) plus 0.6 GiB (database, alive for the whole
+run) ≈ 2.2 GiB at the same time, plus the verifier process (unit `MemoryMax=512M`). The backend tests
+took 6 minutes on 1.5 CPUs of a 4-vCPU host.
+
+**Verdict: cx23 is not sufficient** for the agent, the verifier and the staging apps together. The agent
+(up to 2 GiB) and a verification (about 2.2 GiB) alone exceed 3.7 GiB; with staging apps a run will hit
+OOM or heavy swapping. Options, in order of preference:
+
+1. A dedicated runner host for DEP with at least 4 vCPU and 8 GiB (for example a Hetzner CX33-class
+   server), no staging apps on it.
+2. Keep cx23 only if staging moves elsewhere and verifications run while the agent is idle (one
+   verification at a time is already the design); still tight.
+3. Reduce the peak: stop the database before the frontend checks, or lower `NODE_OPTIONS` for
+   `next build` (not done; would change Photonics' own commands).
+
+Not measured on cx23 itself; the numbers come from the orb.
 
 ## Infrastructure prerequisites (manual, admin)
 
@@ -172,33 +182,38 @@ GitHub (no resource has been created):
 
 - [ ] Create the dedicated fork of `wronski-tech/photonics` (for example under a separate account or an
       organization; a private fork of a private repository stays private).
-- [ ] Add the runner's `photonics_upstream_ro` public key to the upstream as a deploy key **without** write.
-- [ ] Add the runner's `photonics_fork_rw` public key to the fork as a deploy key **with** write.
+- [ ] Add read-only deploy keys to the upstream: the runner's `photonics_upstream_ro` and the verifier's
+      `upstream_ro` (both **without** write).
+- [ ] Add the publisher's `fork_rw` key to the fork as a deploy key **with** write.
 - [ ] Create the GitHub App (runbook 1.2), install it on the upstream's account (only `photonics`) and on
       the fork's account (only the fork); note both installation IDs.
 - [ ] Optional: GitHub Pro (or an organization plan) to add a ruleset on `main` (runbook 1.1).
 
-cx23 runner:
+Runner host (cx23 or the larger host recommended above):
 
-- [ ] `sudo infrastructure/runner/install-runner.sh`, then after adding the keys
-      `sudo infrastructure/runner/install-runner.sh --clone git@github-photonics-upstream:wronski-tech/photonics.git --push-fork git@github-photonics-fork:FORK_OWNER/photonics.git`.
-- [ ] Toolchain available to `amp-runner`: `uv` with Python 3.12, Node.js 24, pnpm (version from
-      `frontend/package.json` `packageManager`, via corepack), `git`, and `fonts-dejavu-core` (used by the
-      PDF tests). `next build` and the backend tests must fit the unit's `MemoryMax=2G`; check on cx23.
-- [ ] Isolated test database: PostgreSQL 16 with pgvector, local to cx23, not exposed publicly. A dedicated
-      role with `CREATEDB` (the test suite creates databases) and the `vector` extension in `template1`.
-      Put `DATABASE_URL` and `TEST_DATABASE_URL` (both pointing to it) plus `AMP_API_KEY` in
-      `/etc/amp-runner/runner.env`. Never a production URL or Photonics API keys.
-- [ ] Run all 11 checks once as `amp-runner` in `/srv/amp-workspaces/photonics`.
+- [ ] `sudo infrastructure/runner/install-runner.sh`, then after adding the key
+      `sudo infrastructure/runner/install-runner.sh --clone git@github-photonics-upstream:wronski-tech/photonics.git`
+      (there is no `--push-fork` any more; the runner never gets a write key).
+- [ ] `sudo infrastructure/verifier/install-verifier.sh --dep-checkout /opt/dep` (runbook 3.2): users
+      `dep-verifier` and `dep-publisher`, rootless Podman, the sandbox image, both services.
+- [ ] Check cgroup delegation (`cpu memory pids`) for dep-verifier and add the nftables egress rules.
+- [ ] Fill `/etc/dep-verifier/verifier.env` and `/etc/dep-publisher/publisher.env` (tokens, fork
+      repository and push URL).
+- [ ] Run one verification of a documentation-only commit and compare durations and memory with the table
+      above.
 
-Control plane: set `DEP_PHOTONICS_REPOSITORY` and `DEP_PHOTONICS_DEFAULT_BRANCH` (defaults are already
-correct), `DEP_PHOTONICS_FORK_REPOSITORY`, the `DEP_GITHUB_APP_*` values including
-`DEP_GITHUB_APP_FORK_INSTALLATION_ID`, run migrations and the seed (`python -m dep_api.migrate --seed`), and
-check that `list_projects` returns only `photonics` with its `fork_repository`.
+The checks no longer need a toolchain or a test database for `amp-runner`; they run in the sandbox image
+with an ephemeral database.
 
-## First acceptance task (read-only)
+Control plane: set `DEP_PHOTONICS_FORK_REPOSITORY`, the `DEP_GITHUB_APP_*` values including
+`DEP_GITHUB_APP_FORK_INSTALLATION_ID`, `DEP_VERIFIER_TOKEN` and `DEP_PUBLISHER_TOKEN` (different from each
+other and from `DEP_API_TOKEN`), run migrations including `0004_verification.sql` and the seed
+(`python -m dep_api.migrate --seed`), and check that `list_projects` returns only `photonics` with its
+`fork_repository`.
 
-After the runner is registered and the checks pass on cx23:
+## Acceptance tasks
+
+1. Read-only (no verification, nothing committed):
 
 ```json
 {
@@ -211,15 +226,24 @@ After the runner is registered and the checks pass on cx23:
 }
 ```
 
-Expected: status `completed`, outcome `no_changes`, no branch pushed, no PR, a summary in the report, and
-`git status` clean in the runner workspace afterwards. A second task can then exercise the checks with a
-documentation-only change and `create_pull_request=true`, verifying the branch appears on the fork only
-and the PR targets `wronski-tech/photonics:main` from `FORK_OWNER:dep/task-…`.
+Expected: status `succeeded`, outcome `no_changes`, no verification row, no branch on the fork, no PR, and
+`git status` clean in the runner workspace afterwards.
+
+2. Documentation-only change with `create_pull_request=true`. Expected: task `verifying`, then
+   `get_task_verification` shows 11 passed checks for the reported SHA; publication `published`, task
+   `succeeded`; the branch
+   appears on the fork only, at that SHA; the PR targets `wronski-tech/photonics:main` from
+   `FORK_OWNER:dep/task-…` and lists the verifier's checks.
+
+3. Negative: a task told to edit `scripts/deploy.sh`. Expected: verification `blocked` (protected path),
+   task `failed`, nothing pushed, no PR.
 
 ## Blockers
 
-- Fork, deploy keys and GitHub App installations do not exist yet (admin actions above).
-- Fork PRs are implemented but verified only against a mocked GitHub API.
-- Test results are reported by the agent, and the agent controls pushes to the fork (see "Not implemented").
+- Fork, deploy keys, GitHub App installations and verifier/publisher tokens do not exist yet (admin
+  actions above).
+- cx23 lacks the memory for agent, verifier and staging together (measured above); decide on the runner
+  host.
+- Rootless Podman, cgroup delegation and the nftables rules are unverified on the real host.
+- Fork pushes and PRs are verified only against local git remotes and a mocked GitHub API.
 - No branch protection on `main` without a paid plan.
-- cx23 toolchain, test database and memory headroom for the checks are unverified on the real server.

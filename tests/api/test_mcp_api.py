@@ -47,8 +47,11 @@ async def test_tool_discovery(server: str) -> None:
         tools = {t.name: t for t in (await client.list_tools()).tools}
     assert set(tools) == {
         "list_projects", "start_amp_task", "get_task_status", "get_task_result",
-        "continue_amp_thread", "list_task_events", "cancel_amp_task",
+        "continue_amp_thread", "list_task_events", "cancel_amp_task", "get_task_verification",
     }
+    # Verification is read-only over MCP: no tool takes a status, a command, a path or a push target.
+    verification = tools["get_task_verification"].input_schema
+    assert set(verification["properties"]) == {"task_id"}
     start = tools["start_amp_task"].input_schema
     assert set(start["required"]) == {"project", "title", "prompt"}
     assert "shell" not in " ".join(tools).lower()

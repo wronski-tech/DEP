@@ -1,6 +1,6 @@
 // Parses the structured block Amp is asked to end every turn with (see prompts/).
 
-export type Outcome = 'changes_pushed' | 'no_changes' | 'failed' | 'blocked'
+export type Outcome = 'changes_pushed' | 'changes_committed' | 'no_changes' | 'failed' | 'blocked'
 
 export interface DepResult {
 	outcome: Outcome
@@ -10,7 +10,7 @@ export interface DepResult {
 	summary: string
 }
 
-const OUTCOMES: readonly string[] = ['changes_pushed', 'no_changes', 'failed', 'blocked']
+const OUTCOMES: readonly string[] = ['changes_pushed', 'changes_committed', 'no_changes', 'failed', 'blocked']
 const BLOCK = /<dep-result>\s*([\s\S]*?)\s*<\/dep-result>/g
 
 export function parseDepResult(text: string, expectedBranch: string): { ok: true; value: DepResult } | { ok: false; error: string } {
@@ -31,9 +31,10 @@ export function parseDepResult(text: string, expectedBranch: string): { ok: true
 	const branch = typeof raw.branch === 'string' ? raw.branch : null
 	const commitSha = typeof raw.commit_sha === 'string' ? raw.commit_sha.toLowerCase() : null
 
-	if (outcome === 'changes_pushed') {
+	const changes = outcome === 'changes_pushed' || outcome === 'changes_committed'
+	if (changes) {
 		if (branch !== expectedBranch) return { ok: false, error: `reported branch ${branch} is not ${expectedBranch}` }
-		if (!commitSha || !/^[0-9a-f]{40}$/.test(commitSha)) return { ok: false, error: 'changes_pushed needs a full 40-character commit_sha' }
+		if (!commitSha || !/^[0-9a-f]{40}$/.test(commitSha)) return { ok: false, error: `${outcome} needs a full 40-character commit_sha` }
 	}
 
 	const t = raw.tests as Record<string, unknown> | null | undefined
@@ -50,8 +51,8 @@ export function parseDepResult(text: string, expectedBranch: string): { ok: true
 		ok: true,
 		value: {
 			outcome,
-			branch: outcome === 'changes_pushed' ? branch : null,
-			commit_sha: outcome === 'changes_pushed' ? commitSha : null,
+			branch: changes ? branch : null,
+			commit_sha: changes ? commitSha : null,
 			tests,
 			summary: typeof raw.summary === 'string' ? raw.summary.slice(0, 4000) : '',
 		},

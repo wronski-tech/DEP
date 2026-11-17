@@ -3,7 +3,9 @@
 DEP lets ChatGPT (user interface and independent reviewer) hand software tasks to Amp (autonomous
 engineering agent) over MCP. ChatGPT calls DEP's MCP tools; DEP queues the task, runs Amp on a remote
 Amp runner through the official Amp SDK, records every step, and opens a pull request after verifying
-the pushed branch. ChatGPT reviews the result and sends follow-ups to the same Amp thread.
+the work. For the Photonics pilot, Amp only commits: the DEP verifier tests the exact commit in sandbox
+containers and the DEP publisher, the only holder of the fork write key, pushes it. ChatGPT reviews the
+result and sends follow-ups to the same Amp thread.
 
 ```
 ChatGPT ──MCP (Streamable HTTP, Bearer)──▶ api (FastAPI + MCP SDK) ──▶ PostgreSQL (source of truth)
@@ -12,8 +14,9 @@ ChatGPT ──MCP (Streamable HTTP, Bearer)──▶ api (FastAPI + MCP SDK) ─
                                                                               (@ampcode/sdk)
                                                                                    │ executor: "runner"
                                                                                    ▼
-                                               Amp runner dep-photonics-cx23 (systemd, non-root)
-                                               /srv/amp-workspaces/photonics ──git push dep/task-*──▶ fork on GitHub
+                                               Amp runner dep-photonics-cx23 (amp-runner): commits only
+                                               dep-verifier (sandboxed checks) ◀──/internal──▶ api
+                                               dep-publisher ──git push <verified sha>──▶ fork on GitHub
 ```
 
 More detail: [docs/architecture.md](docs/architecture.md) · deployment: [docs/runbook.md](docs/runbook.md) ·
@@ -23,14 +26,15 @@ security: [docs/security.md](docs/security.md) · test evidence and limitations:
 
 | Path | Contents |
 | --- | --- |
-| `apps/api/` | Python 3.13 FastAPI app: `/healthz`, `/readyz`, MCP at `/mcp`, bearer auth, PR worker |
+| `apps/api/` | Python 3.13 FastAPI app: `/healthz`, `/readyz`, MCP at `/mcp`, bearer auth, PR worker, internal verifier/publisher endpoints; also the verifier (`python -m dep_api.verifier`) and publisher (`python -m dep_api.publisher`) |
 | `apps/dispatcher/` | TypeScript worker on `@ampcode/sdk`: claims tasks, runs Amp on the runner, persists results |
 | `database/migrations/`, `database/seeds/` | SQL schema and the Photonics pilot seed (docs/pilot-photonics.md) |
 | `config/execution-policy.json` | Platform guard rails the dispatcher enforces (allowed runners, modes, limits) |
 | `prompts/` | Task, follow-up, and stop prompts sent to Amp |
 | `infrastructure/docker/` | Compose deployment, dev Compose, Dockerfiles |
 | `infrastructure/runner/` | systemd unit, install script, and push guard hook for the runner host |
-| `tests/` | API, dispatcher, runner hook, and live end-to-end tests |
+| `infrastructure/verifier/` | verifier and publisher units, install script, Photonics sandbox image |
+| `tests/` | API, verifier (git, sandbox), dispatcher, runner hook, and live end-to-end tests |
 
 ## MCP tools
 
@@ -41,8 +45,9 @@ security: [docs/security.md](docs/security.md) · test evidence and limitations:
 | `get_task_status(task_id)` | Status, stage, progress, Amp thread reference |
 | `get_task_result(task_id)` | Report, tests (as reported by Amp), branch, commit SHA, PR URL and number, errors |
 | `continue_amp_thread(thread_id, message, mode?, create_pull_request?, idempotency_key?)` | Follow-up on the same Amp thread and branch |
+| `get_task_verification(task_id)` | Independent verification: commit, policy hash, every check's exit code and output tail, publication (read-only) |
 | `list_task_events(task_id, after_seq?, limit?)` | Execution history |
-| `cancel_amp_task(task_id)` | Cancel a queued or running task |
+| `cancel_amp_task(task_id)` | Cancel a queued, running or verifying task |
 
 There is no shell or arbitrary-command tool.
 
@@ -70,7 +75,8 @@ node src/main.ts            # or: npm run build && npm start
 
 ```sh
 docker compose -f infrastructure/docker/docker-compose.dev.yml up -d --wait
-(cd apps/api && uv run pytest)                                   # API, MCP, auth, PR worker (GitHub mocked)
+(cd apps/api && uv run pytest)                                   # API, MCP, auth, PR worker (GitHub mocked),
+                                                                 # verifier git + sandbox + flow (needs Docker)
 (cd apps/dispatcher && npx tsc --noEmit && npm test)             # dispatcher (Amp SDK mocked)
 bash tests/runner/pre-push.test.sh                               # push guard hook with real git
 # Live, billed, opt-in: real API + dispatcher + Amp runner + git remote

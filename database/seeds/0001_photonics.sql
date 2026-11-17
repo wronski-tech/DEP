@@ -6,7 +6,8 @@
 -- Note for editors: this file is a SQLAlchemy text() statement, so a colon directly followed by a
 -- letter would be read as a bind parameter. Keep such sequences out of the literals below.
 INSERT INTO projects (slug, name, repo_owner, repo_name, default_branch, runner_id, runner_dir, test_command,
-                      allowed_modes, test_commands, protected_paths, agent_rules, fork_owner, fork_repo_name, fork_required)
+                      allowed_modes, test_commands, protected_paths, agent_rules, fork_owner, fork_repo_name, fork_required,
+                      verification_required, network_test_commands)
 VALUES (
     'photonics', 'Photonics Intelligence', :repo_owner, :repo_name, :default_branch, :runner_id, :runner_dir, NULL,
     ARRAY['low', 'medium', 'high'],
@@ -42,7 +43,16 @@ VALUES (
         'Do not run commands that ingest or import external data (python -m app.cli ingest-*, import-*, research-run-once, startup) and do not call external data APIs.',
         'Do not add or read API keys or tokens (OPENAI_API_KEY, EODHD_API_TOKEN, EPO_OPS_KEY, EPO_OPS_SECRET, OPENALEX_API_KEY) and do not change authentication or authorization code.'
     ],
-    :fork_owner, :fork_repo_name, true
+    :fork_owner, :fork_repo_name, true,
+    -- Amp only commits; the DEP verifier tests the exact commit in a sandbox and the DEP publisher pushes it.
+    true,
+    -- The only checks that get network access in the sandbox: dependency downloads, and next build, which
+    -- fetches Google fonts (frontend/src/app/layout.tsx uses next/font/google).
+    ARRAY[
+        'cd backend && uv sync --frozen',
+        'cd frontend && pnpm install --frozen-lockfile',
+        'cd frontend && pnpm build'
+    ]
 )
 ON CONFLICT (slug) DO UPDATE SET
     repo_owner      = EXCLUDED.repo_owner,
@@ -58,5 +68,7 @@ ON CONFLICT (slug) DO UPDATE SET
     fork_owner      = EXCLUDED.fork_owner,
     fork_repo_name  = EXCLUDED.fork_repo_name,
     fork_required   = EXCLUDED.fork_required,
+    verification_required = EXCLUDED.verification_required,
+    network_test_commands = EXCLUDED.network_test_commands,
     enabled         = true,
     updated_at      = now();

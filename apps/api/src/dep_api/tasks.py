@@ -12,6 +12,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from dep_api.verification import VerificationStore
+
 log = logging.getLogger("dep.tasks")
 
 TERMINAL_STATUSES = ("succeeded", "failed", "cancelled")
@@ -27,13 +29,15 @@ class TaskService:
     redis: Redis
     queue_key: str
     default_mode: str
+    verifications: VerificationStore
 
     async def list_projects(self) -> list[dict[str, Any]]:
         async with self.engine.connect() as conn:
             rows = await conn.execute(
                 text(
                     "SELECT slug, name, repo_owner, repo_name, default_branch, allowed_modes, test_commands, "
-                    "  protected_paths, fork_owner, fork_repo_name FROM projects WHERE enabled ORDER BY slug"
+                    "  protected_paths, fork_owner, fork_repo_name, verification_required "
+                    "FROM projects WHERE enabled ORDER BY slug"
                 )
             )
             return [
@@ -46,6 +50,7 @@ class TaskService:
                     "test_commands": list(r.test_commands),
                     "protected_paths": list(r.protected_paths),
                     "fork_repository": f"{r.fork_owner}/{r.fork_repo_name}" if r.fork_owner else None,
+                    "verification_required": r.verification_required,
                 }
                 for r in rows
             ]
@@ -211,6 +216,7 @@ class TaskService:
             "commit_sha": row.commit_sha,
             "pull_request_url": row.pr_url,
             "pull_request_number": row.pr_number,
+            "verification": await self._verification_summary(task_id),
             "pr_status": row.pr_status,
             "pr_note": result.get("pr_note"),
             "amp_thread_id": row.amp_thread_id,
@@ -239,16 +245,20 @@ class TaskService:
                 await conn.execute(
                     text(
                         "UPDATE tasks SET "
-                        "  status = CASE status WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END, "
-                        "  stage = CASE status WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END, "
-                        "  finished_at = CASE status WHEN 'queued' THEN now() ELSE finished_at END, "
+                        "  status = CASE status WHEN 'running' THEN 'cancelling' ELSE 'cancelled' END, "
+                        "  stage = CASE status WHEN 'running' THEN 'cancelling' ELSE 'cancelled' END, "
+                        "  finished_at = CASE status WHEN 'running' THEN finished_at ELSE now() END, "
+                        "  pr_status = CASE WHEN status = 'verifying' AND create_pull_request THEN 'skipped' "
+                        "    ELSE pr_status END, "
                         "  updated_at = now() "
-                        "WHERE id = :id AND status IN ('queued', 'running') RETURNING status"
+                        "WHERE id = :id AND status IN ('queued', 'running', 'verifying') RETURNING status"
                     ),
                     {"id": task_id},
                 )
             ).one_or_none()
             if row is not None:
+                # A verifying task has no Amp turn left; its open verification and publication end here.
+                await self.verifications.cancel_task(conn, task_id)
                 await conn.execute(
                     text("INSERT INTO task_events (task_id, type, data) VALUES (:id, 'task.cancel_requested', '{}')"),
                     {"id": task_id},
@@ -256,13 +266,63 @@ class TaskService:
         if row is None:
             current = await self._task(task_id)
             return {"task_id": str(task_id), "status": current.status, "cancelled": current.status == "cancelled",
-                    "note": "task was not queued or running; nothing to cancel"}
+                    "note": "task was not queued, running or verifying; nothing to cancel"}
         note = (
-            "cancelled before execution"
+            "cancelled; nothing further runs or is published for this task"
             if row.status == "cancelled"
             else "cancellation requested; the task stays 'cancelling' until the runner confirms the Amp turn has stopped"
         )
         return {"task_id": str(task_id), "status": row.status, "cancelled": row.status == "cancelled", "note": note}
+
+    async def get_verification(self, task_id: uuid.UUID) -> dict[str, Any]:
+        """Latest verification of a task with every check's recorded result (output shortened)."""
+        await self._task(task_id)
+        async with self.engine.connect() as conn:
+            v = (await conn.execute(text(
+                "SELECT id, commit_sha, base_sha, parent_sha, policy_hash, status, reason, sandbox_image, attempts, "
+                "  started_at, finished_at FROM task_verifications WHERE task_id = :id ORDER BY created_at DESC LIMIT 1"
+            ), {"id": task_id})).one_or_none()
+            if v is None:
+                return {"task_id": str(task_id), "verification": None}
+            steps = (await conn.execute(text(
+                "SELECT position, test_id, command, network, status, exit_code, timed_out, signal, duration_ms, "
+                "  stdout, stderr, stdout_truncated, stderr_truncated, sandbox_id FROM task_verification_steps "
+                "WHERE verification_id = :id ORDER BY position"), {"id": v.id})).all()
+            pub = (await conn.execute(text(
+                "SELECT status, reason, fork_repository, branch, commit_sha FROM task_publications "
+                "WHERE verification_id = :id"), {"id": v.id})).one_or_none()
+        return {
+            "task_id": str(task_id),
+            "verification": {
+                "verification_id": str(v.id), "status": v.status, "reason": v.reason, "commit_sha": v.commit_sha,
+                "base_sha": v.base_sha, "parent_sha": v.parent_sha, "policy_hash": v.policy_hash,
+                "sandbox_image": v.sandbox_image, "attempts": v.attempts,
+                "started_at": v.started_at.isoformat() if v.started_at else None,
+                "finished_at": v.finished_at.isoformat() if v.finished_at else None,
+                "checks": [
+                    {"position": s.position, "test_id": s.test_id, "command": s.command, "network": s.network,
+                     "status": s.status, "exit_code": s.exit_code, "timed_out": s.timed_out, "signal": s.signal,
+                     "duration_ms": s.duration_ms, "stdout_tail": s.stdout[-2000:], "stderr_tail": s.stderr[-2000:],
+                     "output_truncated": s.stdout_truncated or s.stderr_truncated, "sandbox_id": s.sandbox_id}
+                    for s in steps
+                ],
+            },
+            "publication": None if pub is None else {
+                "status": pub.status, "reason": pub.reason, "fork_repository": pub.fork_repository,
+                "branch": pub.branch, "commit_sha": pub.commit_sha,
+            },
+        }
+
+    async def _verification_summary(self, task_id: uuid.UUID) -> dict[str, Any] | None:
+        async with self.engine.connect() as conn:
+            v = (await conn.execute(text(
+                "SELECT v.status, v.commit_sha, v.policy_hash, v.reason, pub.status AS publication_status "
+                "FROM task_verifications v LEFT JOIN task_publications pub ON pub.verification_id = v.id "
+                "WHERE v.task_id = :id ORDER BY v.created_at DESC LIMIT 1"), {"id": task_id})).one_or_none()
+        if v is None:
+            return None
+        return {"status": v.status, "commit_sha": v.commit_sha, "policy_hash": v.policy_hash, "reason": v.reason,
+                "publication_status": v.publication_status}
 
     async def _task(self, task_id: uuid.UUID) -> Any:
         async with self.engine.connect() as conn:

@@ -26,6 +26,6 @@ build-backend = "hatchling.build"
 packages = ["src/dep_api"]
 
 [tool.pytest.ini_options]
-testpaths = ["../../tests/api"]
+testpaths = ["../../tests/api", "../../tests/verifier"]
 pythonpath = ["../../tests/api"]
 filterwarnings = ["error::DeprecationWarning:dep_api.*"]

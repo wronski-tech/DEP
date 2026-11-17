@@ -1,9 +1,35 @@
 # PoC status: test evidence, limitations, resources
 
 > Since the Photonics pilot configuration (docs/pilot-photonics.md) the active project is `photonics` on
-> runner `dep-photonics-cx23`. The evidence below was recorded for the earlier CookieOnce placeholder
-> configuration and is kept unchanged as history. Fork-based pull requests (Phase 2.1) are tested only
-> against a mocked GitHub API; independent test verification is not implemented (docs/pilot-photonics.md).
+> runner `dep-photonics-cx23`. The evidence under "Acceptance tests" was recorded for the earlier
+> CookieOnce placeholder configuration and is kept unchanged as history. Phase 2.3 (independent
+> verification) is summarised in the next section.
+
+## Phase 2.3: trusted verifier, sandbox and publisher (2026-11-17)
+
+Recorded in an Amp orb with Docker. Nothing was deployed; no GitHub resource was created or used.
+
+| Area | How it was verified | Result |
+| --- | --- | --- |
+| Verification state machine, internal API, tokens, policy hash, reaper, cancel, MCP read tool | `tests/api/test_verification_api.py` against real PostgreSQL | ✅ |
+| End to end: agent commit → verifier → publisher → PR gate | `tests/api/test_verification_flow.py`: real verifier and publisher code, local git repositories (upstream, fork as bare repos), Docker sandboxes, mocked GitHub API for the PR | ✅ local · ⏳ real GitHub |
+| Hardened git, `-z` diff parser, protected paths, submodules, hostile `.git/config` and hooks | `tests/verifier/test_trusted_git.py` | ✅ |
+| Sandbox flags, no credentials in the container, limits, OOM, timeout, abort, cleanup | `tests/verifier/test_sandbox.py` against rootful Docker | ✅ Docker · ⏳ rootless Podman |
+| Dispatcher: `changes_committed` → `verifying` with a verification row; no push instructions | `tests/dispatcher/worker.test.ts` | ✅ |
+| Users, keys, file permissions of install-runner.sh + install-verifier.sh | Ubuntu 24.04 container, Podman/uv/apt stubbed | ✅ layout · ⏳ real host |
+| All 11 Photonics checks in the sandbox | real verifier on a local Photonics copy (docs/pilot-photonics.md) | ✅ passed, 449 s |
+
+```
+(cd apps/api && uv run pytest -q)                 126 passed, 0 failed, 0 skipped
+mypy --strict apps/api/src/dep_api                no issues (22 files)
+(cd apps/dispatcher && npx tsc --noEmit && npm test)   ok · 40 passed
+bash tests/runner/pre-push.test.sh                6/6 ok
+docker compose -f infrastructure/docker/docker-compose.yml config -q   ok
+```
+
+Not verified: rootless Podman, cgroup delegation and nftables egress rules on cx23; seccomp (the orb's
+Docker has none); real GitHub fork pushes and PRs. cx23's memory is insufficient for agent, verifier and
+staging together (docs/pilot-photonics.md, "Resources on cx23").
 
 Recorded 2026-11-16. "Live" means real services were used; "mocked" means a test double stood in.
 

@@ -448,3 +448,113 @@ describe('cancellation', () => {
 		assert.equal(amp.calls.length, 1)
 	})
 })
+
+describe('independent verification (verification_required projects)', () => {
+	function committed(branch: string, sha = 'b'.repeat(40)): string {
+		return depBlock({ outcome: 'changes_committed', branch, commit_sha: sha, tests: { command: 'all', passed: true, summary: 'all green' }, summary: 'Added a footer.' })
+	}
+
+	beforeEach(async () => {
+		await pool.query(`UPDATE projects SET verification_required = true, test_commands = ARRAY['npm test']`)
+	})
+
+	test('the agent only commits; its success claim leaves the task verifying, not succeeded', async () => {
+		const id = await insertTask(pool, projectId, { create_pull_request: true })
+		const branch = `dep/task-${id}`
+		const amp = new FakeAmp(async function* () {
+			yield system()
+			yield success(committed(branch))
+		})
+		await dispatcher(pool, amp).runOnce()
+
+		const prompt = amp.calls[0]!.prompt as string
+		assert.doesNotMatch(prompt, /git push -u/)
+		assert.match(prompt, /Do not push: this workspace has no push access/)
+		assert.match(prompt, /Never run `git push`/)
+		assert.match(prompt, /"outcome": "changes_committed"/)
+		assert.doesNotMatch(prompt, /reset --hard/)
+
+		const row = await task(pool, id)
+		assert.equal(row.status, 'verifying')
+		assert.equal(row.stage, 'verification_pending')
+		assert.equal(row.finished_at, null)
+		assert.equal(row.commit_sha, 'b'.repeat(40))
+		assert.equal(row.pr_status, 'not_requested', 'no pull request is requested on the agent\'s word')
+		assert.equal(row.claimed_by, null)
+		const v = (await pool.query('SELECT * FROM task_verifications WHERE task_id = $1', [id])).rows
+		assert.equal(v.length, 1)
+		assert.deepEqual(
+			{ status: v[0].status, sha: v[0].commit_sha, branch: v[0].branch, repo: v[0].repository, hash: v[0].policy_hash },
+			{ status: 'pending', sha: 'b'.repeat(40), branch, repo: 'acme/cookieonce', hash: null },
+		)
+		const types = await eventTypes(pool, id)
+		assert.deepEqual(types.slice(-2), ['task.verifying', 'verification.requested'])
+	})
+
+	test('a verifying task holds the single active slot, so no other Amp run touches the workspace', async () => {
+		const first = await insertTask(pool, projectId)
+		await dispatcher(pool, new FakeAmp(async function* () {
+			yield system()
+			yield success(committed(`dep/task-${first}`))
+		})).runOnce()
+		await insertTask(pool, projectId)
+		const amp = new FakeAmp(async function* () {
+			yield system()
+		})
+		assert.equal(await dispatcher(pool, amp).runOnce(), false)
+		assert.equal(amp.calls.length, 0)
+	})
+
+	test('rejects changes_pushed from a project that must not push, and changes_committed from one that pushes', async () => {
+		const id = await insertTask(pool, projectId, { create_pull_request: true })
+		await dispatcher(pool, new FakeAmp(async function* () {
+			yield system()
+			yield success(pushed(`dep/task-${id}`))
+		})).runOnce()
+		let row = await task(pool, id)
+		assert.deepEqual([row.status, row.error.code, row.pr_status], ['failed', 'invalid_result', 'skipped'])
+
+		await pool.query('UPDATE projects SET verification_required = false')
+		const other = await insertTask(pool, projectId)
+		await dispatcher(pool, new FakeAmp(async function* () {
+			yield system()
+			yield success(committed(`dep/task-${other}`))
+		})).runOnce()
+		row = await task(pool, other)
+		assert.deepEqual([row.status, row.error.code], ['failed', 'invalid_result'])
+		assert.equal((await pool.query('SELECT count(*)::int AS n FROM task_verifications')).rows[0].n, 0)
+	})
+
+	test('a commit on another branch or without a full SHA is never sent to verification', async () => {
+		const id = await insertTask(pool, projectId)
+		await dispatcher(pool, new FakeAmp(async function* () {
+			yield system()
+			yield success(committed('dep/task-someone-else'))
+		})).runOnce()
+		assert.equal((await task(pool, id)).error.code, 'invalid_result')
+		assert.equal((await pool.query('SELECT count(*)::int AS n FROM task_verifications')).rows[0].n, 0)
+	})
+
+	test('follow-ups continue the local branch without pushing or resetting it', async () => {
+		const root = await insertTask(pool, projectId)
+		await dispatcher(pool, new FakeAmp(async function* () {
+			yield system()
+			yield success(committed(`dep/task-${root}`, 'c'.repeat(40)))
+		})).runOnce()
+		// Verification and publication finished.
+		await pool.query(`UPDATE tasks SET status = 'succeeded' WHERE id = $1`, [root])
+		await pool.query(`UPDATE task_verifications SET status = 'invalidated' WHERE task_id = $1`, [root])
+		const follow = await insertTask(pool, projectId, { kind: 'continue', parent_task_id: root, agent_thread_id: (await task(pool, root)).agent_thread_id, prompt: 'Rename foo.' })
+		const amp = new FakeAmp(async function* () {
+			yield system()
+			yield success(committed(`dep/task-${root}`, 'd'.repeat(40)))
+		})
+		await dispatcher(pool, amp).runOnce()
+		const prompt = amp.calls[0]!.prompt as string
+		assert.match(prompt, new RegExp(`If the local branch \`dep/task-${root}\` exists, check it out`))
+		assert.match(prompt, /Never recreate or reset a branch/)
+		assert.doesNotMatch(prompt, /git push -u/)
+		const v = (await pool.query('SELECT commit_sha, branch FROM task_verifications WHERE task_id = $1', [follow])).rows
+		assert.deepEqual(v, [{ commit_sha: 'd'.repeat(40), branch: `dep/task-${root}` }])
+	})
+})

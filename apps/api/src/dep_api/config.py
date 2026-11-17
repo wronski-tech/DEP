@@ -46,9 +46,18 @@ class Settings(BaseSettings):
     github_api_url: str = "https://api.github.com"
     pr_poll_seconds: float = 10.0
 
+    # Tokens of the DEP verifier and publisher on the runner host (internal endpoints only). Unset: the
+    # endpoints reject every request, so tasks of verification_required projects stay 'verifying' until
+    # the reaper fails them.
+    verifier_token: SecretStr | None = Field(default=None, min_length=32)
+    publisher_token: SecretStr | None = Field(default=None, min_length=32)
+    verification_stale_seconds: int = Field(default=120, ge=30)
+    verification_max_attempts: int = Field(default=3, ge=1)
+    verification_pending_timeout_minutes: int = Field(default=120, ge=5)
+
     @field_validator(
         "github_app_id", "github_app_installation_id", "github_app_private_key", "github_app_fork_installation_id",
-        "photonics_fork_repository", mode="before"
+        "photonics_fork_repository", "verifier_token", "publisher_token", mode="before"
     )
     @classmethod
     def _empty_is_unset(cls, value: object, info: ValidationInfo) -> object:
@@ -77,6 +86,13 @@ class Settings(BaseSettings):
             raise ValueError(
                 "DEP_GITHUB_APP_ID, DEP_GITHUB_APP_INSTALLATION_ID and DEP_GITHUB_APP_PRIVATE_KEY must be set together"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _distinct_tokens(self) -> "Settings":
+        tokens = [t.get_secret_value() for t in (self.api_token, self.verifier_token, self.publisher_token) if t]
+        if len(tokens) != len(set(tokens)):
+            raise ValueError("DEP_API_TOKEN, DEP_VERIFIER_TOKEN and DEP_PUBLISHER_TOKEN must all differ")
         return self
 
     @property

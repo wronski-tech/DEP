@@ -1,8 +1,11 @@
 # Rootless Podman API of dep-sandbox, the only way the DEP verifier starts containers.
-# Installed by install-verifier.sh into ~dep-sandbox/.config/systemd/user/. The socket's group is
-# dep-verifier (directory /run/dep-sandbox is 2750 dep-sandbox:dep-verifier); nobody else can connect.
+# Installed by install-verifier.sh into /etc/systemd/user/ (root's, Phase 2.6.9, A-F2: the installer
+# writes nothing into dep-sandbox's home), and only for dep-sandbox's user manager (ConditionUser). The
+# socket's group is dep-verifier (directory /run/dep-sandbox is 2750 dep-sandbox:dep-verifier); nobody
+# else can connect.
 [Unit]
 Description=Rootless Podman API for the DEP verifier
+ConditionUser=dep-sandbox
 
 [Socket]
 ListenStream=/run/dep-sandbox/podman.sock

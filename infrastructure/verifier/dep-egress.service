@@ -1,13 +1,15 @@
 # DEP egress proxy: the only way sandbox network checks reach the internet. Installed by
-# install-verifier.sh. It listens on 127.0.0.1:3128 only (it refuses any non-loopback listen address);
+# install-verifier.sh. Socket-activated: dep-egress.socket (systemd) holds 127.0.0.1:3128 and passes it
+# in; the proxy refuses a socket on any other address or port, and may bind nothing itself;
 # sandbox containers reach it through pasta's gateway mapping, and only dep-sandbox may connect to the
 # port (nftables table inet dep_sandbox, which also drops it on every interface but lo). The proxy
 # allows CONNECT to allowlisted host names on port 443 that resolve to public addresses
 # (apps/api/src/dep_api/egress_proxy.py).
 [Unit]
 Description=DEP egress proxy for sandbox network checks
-After=network-online.target
+After=network-online.target dep-egress.socket
 Wants=network-online.target
+Requires=dep-egress.socket
 
 [Service]
 Type=simple
@@ -39,9 +41,9 @@ RestrictRealtime=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-# The only port it may bind (cgroup BPF; outbound connections are not explicit binds). IPAddressDeny=
-# cannot help here: it would filter the proxy's outbound traffic too, not only inbound.
-SocketBindAllow=tcp:3128
+# It may bind no port at all (cgroup BPF): the listening socket comes from dep-egress.socket, and outbound
+# connections are not explicit binds. IPAddressDeny= cannot help here: it would filter the proxy's
+# outbound traffic too, not only inbound.
 SocketBindDeny=any
 CapabilityBoundingSet=
 AmbientCapabilities=

@@ -162,7 +162,10 @@ class Verifier:
             if s.db_image:
                 network = f"dep-v-{job.verification_id.hex[:12]}"
                 await self.runtime.create_network(network)
-                db, db_env = await self._start_db(network, job.verification_id)
+                # The database lives for the whole run: every test command's timeout plus the preparation.
+                db, db_env = await self._start_db(network, job.verification_id,
+                                                  s.command_timeout_s * (len(policy.test_commands) + 1)
+                                                  + s.export_timeout_s + 600)
             prep = await self.runtime.run(RunSpec(
                 image=s.sandbox_image, name_prefix=f"dep-v-{job.verification_id.hex[:8]}-prep",
                 command=(f"git init --quiet --initial-branch=dep {REPO} && "
@@ -314,7 +317,7 @@ class Verifier:
         if links:
             raise Blocked(f"submodules are not supported: {', '.join(links)}")
 
-    async def _start_db(self, network: str, vid: uuid.UUID) -> tuple[str, dict[str, str]]:
+    async def _start_db(self, network: str, vid: uuid.UUID, max_seconds: float) -> tuple[str, dict[str, str]]:
         s = self.settings
         assert s.db_image
         password = secrets.token_hex(24)
@@ -322,7 +325,7 @@ class Verifier:
         uid, gid = s.db_user.split(":")
         await self.runtime.start_service(
             name, s.db_image, network=network, alias="db", user=s.db_user, memory_mb=s.db_memory_mb, pids=256,
-            cpus=s.db_cpus, log_driver=s.db_log_driver, log_max_size=f"{s.db_log_max_mb}m",
+            cpus=s.db_cpus, log_driver=s.db_log_driver, log_max_size=f"{s.db_log_max_mb}m", max_seconds=max_seconds,
             env={"POSTGRES_USER": "dep_test", "POSTGRES_PASSWORD": password, "POSTGRES_DB": s.db_name,
                  "PGDATA": "/var/lib/postgresql/data/pgdata"},
             # Data lives in tmpfs, which counts against the container's memory limit; durability is

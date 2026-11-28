@@ -217,20 +217,14 @@ class VerificationStore:
             if row is None or row.status != "running" or row.worker_id != worker_id:
                 raise Conflict("verification is not running for this worker")
 
-            status: str = report.status
-            reason = report.reason
             policy = ProjectPolicy.from_dict(row.policy)
-            steps_ok, steps_problem = _check_steps(report, policy)
-            if report.commit_sha != row.commit_sha or report.policy_hash != row.policy_hash:
-                status, reason = "failed", "the report does not match the claimed commit or policy"
-            elif current_policy_hash(row) != row.policy_hash:
-                status, reason = "invalidated", "the project's test policy changed during verification"
+            invalidated = None
+            if current_policy_hash(row) != row.policy_hash:
+                invalidated = "the project's test policy changed during verification"
             elif row.task_status != "verifying" or row.task_commit_sha != row.commit_sha:
-                status, reason = "invalidated", f"the task is {row.task_status} or its commit changed"
-            elif not steps_ok:
-                status, reason = "failed", f"inconsistent verification report: {steps_problem}"
-            elif status == "passed" and (report.base_sha is None or not _all_passed(report, policy)):
-                status, reason = "failed", "a passed report must include every configured check, all passed, and the base commit"
+                invalidated = f"the task is {row.task_status} or its commit changed"
+            status, reason = judge_report(report, policy, row.commit_sha, row.policy_hash, invalidated)
+            steps_ok, _ = _check_steps(report, policy)
 
             if steps_ok:
                 for step in report.steps:
@@ -452,6 +446,22 @@ def _claim_problem(row: Any) -> str | None:
     if row.fork_required and not row.fork_owner:
         return f"project {row.slug} has no fork configured, so a verified commit could not be published"
     return None
+
+
+def judge_report(report: VerificationReport, policy: ProjectPolicy, commit_sha: str, policy_hash: str,
+                 invalidated: str | None = None) -> tuple[str, str | None]:
+    """The final status of a verification report for the claimed commit and policy, which may be stricter
+    than the reported one. `invalidated` is a reason from outside the report (the task or policy changed)."""
+    steps_ok, steps_problem = _check_steps(report, policy)
+    if report.commit_sha != commit_sha or report.policy_hash != policy_hash:
+        return "failed", "the report does not match the claimed commit or policy"
+    if invalidated:
+        return "invalidated", invalidated
+    if not steps_ok:
+        return "failed", f"inconsistent verification report: {steps_problem}"
+    if report.status == "passed" and (report.base_sha is None or not _all_passed(report, policy)):
+        return "failed", "a passed report must include every configured check, all passed, and the base commit"
+    return report.status, report.reason
 
 
 def _check_steps(report: VerificationReport, policy: ProjectPolicy) -> tuple[bool, str | None]:

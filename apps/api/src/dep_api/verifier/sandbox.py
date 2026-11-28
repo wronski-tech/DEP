@@ -14,6 +14,7 @@ dep-sandbox's network is restricted by the host firewall (docs/execution-plane.m
 
 import asyncio
 import json
+import math
 import os
 import re
 import secrets
@@ -24,6 +25,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 LABEL = "dep.verifier=1"
+# Podman's own deadline (conmon kills the container) lies this far behind the verifier's: the verifier's
+# kill path, which reports a timeout, stays the normal one; conmon's only matters once the verifier is gone
+# (Phase 2.6.9, B-F1: containers no longer outlive a dead verifier for long).
+RUNTIME_GRACE_S = 60
 # Oldest Podman the sandbox was validated with: 4.9.3 is what Ubuntu 24.04 ships.
 MIN_PODMAN = (4, 9)
 
@@ -191,6 +196,8 @@ class ContainerRuntime:
             "--ulimit", "core=0", "--ipc", "private", "--hostname", "sandbox",
             "--log-driver", "none", "--pull", "never",
         ]
+        if self._podman():
+            args += ["--timeout", str(math.ceil(lim.timeout_s) + RUNTIME_GRACE_S)]
         if spec.group_add == "keep-groups":
             args += ["--annotation", "run.oci.keep_original_groups=1"]
         elif spec.group_add:
@@ -282,13 +289,15 @@ class ContainerRuntime:
     async def start_service(self, name: str, image: str, *, network: str, alias: str, env: dict[str, str],
                             user: str, tmpfs: list[str], memory_mb: int, pids: int, cpus: float,
                             log_driver: str = "none", log_max_size: str = "8m",
-                            command: Sequence[str] = ()) -> None:
+                            command: Sequence[str] = (), max_seconds: float | None = None) -> None:
         args = [
             "run", "--detach", "--name", name, "--label", LABEL, "--network", network, "--network-alias", alias,
             "--user", user, *self._security(), "--read-only",
             "--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m", "--pids-limit", str(pids),
             "--cpus", str(cpus), "--log-driver", log_driver, "--pull", "never",
         ]
+        if max_seconds is not None and self._podman():
+            args += ["--timeout", str(math.ceil(max_seconds) + RUNTIME_GRACE_S)]
         if log_driver != "none":
             # Bounded and removed with the container: k8s-file (Podman) truncates at max-size; json-file
             # (Docker) keeps at most two files of max-size.
@@ -304,10 +313,13 @@ class ContainerRuntime:
     async def exec(self, name: str, *argv: str, timeout: float = 60) -> tuple[int, str, str]:
         return await self._cli("exec", name, *argv, timeout=timeout, check=False)
 
+    def _podman(self) -> bool:
+        return Path(self.binary).name == "podman"
+
     def tmpfs_owned(self, path: str, uid: str, gid: str, options: str) -> str:
         """A tmpfs mount owned by uid:gid inside the container: Docker takes uid=/gid=, Podman the U flag
         (chown to the container user; it rejects uid=/gid=)."""
-        owner = "U" if Path(self.binary).name == "podman" else f"uid={uid},gid={gid}"
+        owner = "U" if self._podman() else f"uid={uid},gid={gid}"
         return f"{path}:{options},{owner}"
 
     async def logs_tail(self, name: str, lines: int = 200) -> str:

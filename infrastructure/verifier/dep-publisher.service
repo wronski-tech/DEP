@@ -10,7 +10,7 @@ User=dep-publisher
 Group=dep-publisher
 EnvironmentFile=/etc/dep-publisher/publisher.env
 Environment=HOME=/var/lib/dep-publisher
-Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=PATH=/usr/bin:/bin
 WorkingDirectory=/var/lib/dep-publisher
 ExecStart=@DEP_CHECKOUT@/apps/api/.venv/bin/python -m dep_api.publisher
 Restart=on-failure

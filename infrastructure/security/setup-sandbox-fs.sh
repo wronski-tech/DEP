@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Prepares the dedicated sandbox filesystem with XFS project quotas (docs/execution-plane.md, "Disk").
 # Run as root on the execution host before install-verifier.sh. Dry run unless --apply is given.
 #
@@ -17,6 +17,8 @@
 # Never formats an existing filesystem without --format, never touches another mount, and writes
 # /etc/fstab, /etc/projects and /etc/projid idempotently (one line each, replaced when changed).
 set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin   # fixed: root never looks up commands in /usr/local or the caller's PATH
+[ "$EUID" != 0 ] || { export HOME=/root; unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR CONTAINERS_CONF CONTAINERS_STORAGE_CONF CONTAINERS_REGISTRIES_CONF CONTAINER_HOST CONTAINER_CONNECTION DOCKER_HOST REGISTRY_AUTH_FILE TMPDIR; }   # A6: root never reads a service user's HOME/XDG/containers config
 
 DEVICE="" IMAGE="" SIZE="" FORMAT=0 APPLY=0
 MOUNT=/srv/dep-sandbox
@@ -37,7 +39,7 @@ while [ $# -gt 0 ]; do
 done
 fail() { echo "ERROR: $*" >&2; exit 1; }
 run() { if [ "$APPLY" = 1 ]; then echo "+ $*"; "$@"; else echo "would run: $*"; fi; }
-[ "$(id -u)" = 0 ] || fail "run as root"
+[ "$EUID" = 0 ] || fail "run as root"
 { [ -n "$DEVICE" ] && [ -z "$IMAGE" ]; } || { [ -z "$DEVICE" ] && [ -n "$IMAGE" ]; } || fail "give exactly one of --device or --image"
 for q in "$WORK_QUOTA" "$STORAGE_QUOTA" ${SIZE:+"$SIZE"}; do [[ "$q" =~ ^[0-9]+[MGT]$ ]] || fail "invalid size $q (use e.g. 20G)"; done
 [[ "$MOUNT" =~ ^/srv/[a-z0-9-]+$ ]] || fail "--mount must be /srv/<name>"

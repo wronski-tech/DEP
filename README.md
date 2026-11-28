@@ -22,7 +22,8 @@ ChatGPT ──MCP (Streamable HTTP, Bearer)──▶ api (FastAPI + MCP SDK) ─
 
 More detail: [docs/architecture.md](docs/architecture.md) · deployment: [docs/runbook.md](docs/runbook.md) ·
 execution plane (runner host hardening, firewall, sandbox, Ubuntu 24.04 compatibility, acceptance checks):
-[docs/execution-plane.md](docs/execution-plane.md) · security: [docs/security.md](docs/security.md) · test
+[docs/execution-plane.md](docs/execution-plane.md) · host validation runbook (Phase 2.6):
+[docs/phase-2.6-host-validation.md](docs/phase-2.6-host-validation.md) · security: [docs/security.md](docs/security.md) · test
 evidence and limitations: [docs/status.md](docs/status.md).
 
 ## Repository layout

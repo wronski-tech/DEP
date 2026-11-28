@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Network isolation tests for DEP sandbox containers and the egress proxy (docs/execution-plane.md,
 # "Acceptance"). Run as root on the execution host after install-verifier.sh and install-firewall.sh,
 # with dep-egress running and dep-verifier stopped (its traffic would move the counters).
@@ -14,10 +14,14 @@
 #   INCONCLUSIVE  the client failed but the rule was not exercised (no route inside the container, a
 #                 name that did not resolve, a target that is not reachable from the host either...).
 #                 Not proof of isolation, and not counted as a pass;
-#   NOT TESTED    the test could not run here (for example no IPv6 on the host).
+#   NOT TESTED    the test could not run (no --control-plane given, --no-external-fixture, ...);
+#   N/A           the path does not exist on this host, with evidence: an IPv6 target from a host with no
+#                 IPv6 default route, where the container's client got no-route; or the IPv6 external
+#                 client on a host with IPv6 disabled. Rerun after enabling IPv6.
 # Probe results distinguish open, refused, timeout, no-route and dns-error.
 #
-# Exit code: 1 when any row FAILs, 3 when none fails but a row is INCONCLUSIVE, 0 otherwise.
+# Exit code: 1 when any row FAILs; 3 when none fails but a row is INCONCLUSIVE or NOT TESTED (not
+# ready: never a pass); 0 when every row is PASS or N/A.
 #
 # Changes: starts and removes its own containers and internal network; unless --no-external-fixture,
 # creates for a few seconds a network namespace "dep-nc-<pid>" with a veth pair on 198.18.233.0/30 and
@@ -28,7 +32,8 @@
 # rollback-firewall.sh, run this script (the isolation rows must FAIL: proof that the targets were
 # reachable and the rules are what blocks them), then install-firewall.sh --apply again.
 set -euo pipefail
-PATH="$PATH:/usr/sbin:/sbin"
+PATH=/usr/sbin:/usr/bin:/sbin:/bin   # fixed: root never looks up commands in /usr/local or the caller's PATH
+[ "$EUID" != 0 ] || { export HOME=/root; unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR CONTAINERS_CONF CONTAINERS_STORAGE_CONF CONTAINERS_REGISTRIES_CONF CONTAINER_HOST CONTAINER_CONNECTION DOCKER_HOST REGISTRY_AUTH_FILE TMPDIR; }   # A6: root never reads a service user's HOME/XDG/containers config
 
 IMAGE="localhost/dep-sandbox-photonics:1"
 PROXY=""
@@ -49,7 +54,7 @@ while [ $# -gt 0 ]; do
 	*) echo "unknown argument: $1" >&2; exit 2 ;;
 	esac
 done
-[ "$(id -u)" = 0 ] || { echo "run as root (it acts as dep-verifier through sudo and reads nft counters)" >&2; exit 2; }
+[ "$EUID" = 0 ] || { echo "run as root (it acts as dep-verifier through sudo and reads nft counters)" >&2; exit 2; }
 
 gw="$(ip -4 route show default | awk '{print $3; exit}')"
 if [ -z "$PROXY" ]; then
@@ -63,14 +68,14 @@ done
 PROXY_PORT="${PROXY##*:}"
 SANDBOX_UID="$(id -u dep-sandbox)"
 
-podman_r() { sudo -u dep-verifier -H env CONTAINER_HOST="$SOCKET" podman --remote "$@"; }
+podman_r() { sudo -u dep-verifier -H /usr/bin/env PATH=/usr/sbin:/usr/bin:/sbin:/bin CONTAINER_HOST="$SOCKET" podman --remote "$@"; }
 TAG="dep-netcheck-$$"
 NS="dep-nc-$$"
 FIX_PID=""
-NPASS=0 NFAIL=0 NINC=0 NNT=0
+NPASS=0 NFAIL=0 NINC=0 NNT=0 NNA=0 NWARN=0
 row() { # verdict description detail
 	printf '%-12s %-60s %s\n' "$1" "$2" "$3"
-	case "$1" in PASS) NPASS=$((NPASS + 1)) ;; FAIL) NFAIL=$((NFAIL + 1)) ;; INCONCLUSIVE) NINC=$((NINC + 1)) ;; *) NNT=$((NNT + 1)) ;; esac
+	case "$1" in PASS) NPASS=$((NPASS + 1)) ;; FAIL) NFAIL=$((NFAIL + 1)) ;; INCONCLUSIVE) NINC=$((NINC + 1)) ;; N/A) NNA=$((NNA + 1)) ;; WARN) NWARN=$((NWARN + 1)) ;; *) NNT=$((NNT + 1)) ;; esac
 }
 cleanup() {
 	podman_r rm -f -t 0 "$TAG-probe" "$TAG-peer" "$TAG-iprobe" >/dev/null 2>&1 || true
@@ -90,7 +95,7 @@ nft list table inet dep_sandbox >/dev/null 2>&1 || TABLE=0
 
 # Packets counted so far by the rule with this comment (0 when the table or rule is missing).
 counter() {
-	nft -j list table inet dep_sandbox 2>/dev/null | python3 -c '
+	nft -j list table inet dep_sandbox 2>/dev/null | python3 -I -S -c '
 import json, sys
 want = sys.argv[1]
 for item in json.load(sys.stdin).get("nftables", []):
@@ -123,12 +128,15 @@ expect_blocked() {
 	c0="$(counter "$4")"; got="$($fn "$2" "$3")"; c1="$(counter "$4")"
 	if [ "$got" = open ]; then row FAIL "$1" "$2:$3 open"
 	elif [ "$c1" -gt "$c0" ]; then row PASS "$1" "$2:$3 $got; rule \"$4\" +$((c1 - c0))"
+	elif [[ "$2" == *:* ]] && [ -z "$host_route6" ] && [ "$got" = no-route ]; then
+		row "N/A" "$1" "$2:$3 no-route: the host has no IPv6 default route (no IPv6 path to filter)"
 	else row INCONCLUSIVE "$1" "$2:$3 $got; rule \"$4\" not exercised"; fi
 }
-host_reach() { python3 -c "$PROBE" "$1" "$2" 2>/dev/null || echo error; }
+host_reach() { python3 -I -S -c "$PROBE" "$1" "$2" 2>/dev/null || echo error; }
 
 host_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") print $(i+1)}')"
 host_ip6="$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/ {sub(/\/.*/, "", $2); print $2; exit}')"
+host_route6="$(ip -6 route show default 2>/dev/null)"
 dns=""
 for f in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
 	[ -r "$f" ] && dns="$(awk '/^nameserver/ {print $2; exit}' "$f")" && [ -n "$dns" ] && break
@@ -136,10 +144,16 @@ done
 echo "host: ip=${host_ip:-?} ip6=${host_ip6:-none} gateway=${gw:-?} proxy as containers see it=$PROXY sandbox uid=$SANDBOX_UID"
 
 echo "== egress proxy: listen addresses =="
-listen="$(ss -Hltn "sport = :$PROXY_PORT" | awk '{print $4}' | sort -u | tr '\n' ' ')"
-if [ -z "$listen" ]; then row FAIL "proxy listening" "nothing listens on port $PROXY_PORT (start dep-egress)"
-elif grep -qvE '^(127\.[0-9.]+|\[::1\]):' <<<"$(tr ' ' '\n' <<<"$listen" | sed '/^$/d')"; then row FAIL "proxy listens on loopback only" "$listen"
-else row PASS "proxy listens on loopback only" "$listen"; fi
+# Exactly one listener that can take IPv4 traffic, 127.0.0.1 (Phase 2.6.7). IPv6-only listeners
+# ([::1], [::]) are reported, not a FAIL (Phase 2.6.9, B-F3): any local user can open them, and the
+# sandbox cannot reach them (tested below with an impostor on [::1]).
+all="$(ss -Hltn "sport = :$PROXY_PORT" | awk '{print $4}' | sort)"
+listen="$(awk '!($0 ~ /^\[/ && tolower($0) !~ /^\[::ffff:/)' <<<"$all" | sed '/^$/d' | tr '\n' ' ')"
+v6only="$(awk '$0 ~ /^\[/ && tolower($0) !~ /^\[::ffff:/' <<<"$all" | tr '\n' ' ')"
+if [ -z "$listen" ]; then row FAIL "proxy listening" "nothing listens on 127.0.0.1:$PROXY_PORT (start dep-egress.socket)"
+elif [ "$listen" != "127.0.0.1:$PROXY_PORT " ]; then row FAIL "proxy listens on 127.0.0.1 only" "$listen(expected exactly 127.0.0.1:$PROXY_PORT)"
+else row PASS "proxy listens on 127.0.0.1 only" "$listen"; fi
+[ -z "$v6only" ] || row WARN "IPv6-only listener on the proxy port" "$v6only(not reachable from the sandbox; someone opened it)"
 
 echo "== sandbox -> proxy (positive path) =="
 got="$(in_probe "${PROXY%:*}" "$PROXY_PORT")"
@@ -163,9 +177,41 @@ check_proxy "example.com:443" " 403 " "host not on the allowlist refused"
 check_proxy "169.254.169.254:443" " 403 " "IP literal (metadata) refused by the proxy"
 check_proxy "$PUBLIC_HOST:22" " 403 " "non-443 port refused by the proxy"
 check_proxy "localhost:443" " 403 " "localhost refused by the proxy"
+# DNS rebinding: an allowlisted name that resolves to a non-public address must be refused after
+# resolution (the installed allowlist has no such name, so a throwaway proxy instance with the same code,
+# allowlist "localhost", on another loopback port, as user nobody, answers this one request).
+PY="$(cd "$(dirname "$0")/../.." && pwd)/apps/api/.venv/bin/python"
+if [ -x "$PY" ]; then
+	rb_dir="$(mktemp -d)"; chmod 0755 "$rb_dir"; echo localhost >"$rb_dir/allowlist"; chmod 0644 "$rb_dir/allowlist"
+	rb_port=$((20000 + RANDOM % 20000))
+	DEP_EGRESS_LISTEN_PORT="$rb_port" DEP_EGRESS_ALLOWLIST_FILE="$rb_dir/allowlist" timeout 20 \
+		setpriv --reuid=nobody --regid=nogroup --clear-groups "$PY" -I -m dep_api.egress_proxy >/dev/null 2>&1 &
+	rb_pid=$!
+	for _ in $(seq 40); do ss -Hltn "sport = :$rb_port" | grep -q . && break; sleep 0.25; done
+	rb="$(python3 -I -S -c '
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5)
+s.sendall(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+data = b""
+while chunk := s.recv(300):
+    data += chunk
+print(data.decode(errors="replace").replace("\r\n", " "))' "$rb_port" 2>&1 || echo error)"
+	kill "$rb_pid" 2>/dev/null || true; wait "$rb_pid" 2>/dev/null || true; rm -rf "$rb_dir"
+	if grep -q ' 403 ' <<<"$rb" && grep -q 'non-public' <<<"$rb"; then
+		row PASS "DNS rebinding: allowlisted name resolving to loopback refused" "localhost -> 403 non-public address"
+	else row FAIL "DNS rebinding: allowlisted name resolving to loopback refused" "${rb:0:120}"; fi
+else
+	row "NOT TESTED" "DNS rebinding" "no interpreter at $PY"
+fi
 
 echo "== proxy port: other local users (only dep-sandbox may connect) =="
-as_user_probe() { sudo -u "$1" python3 -c "$PROBE" "$2" "$3" 2>/dev/null || echo error; }
+# A probe as dep-sandbox runs inside its containment cgroup user-SUID.slice (2.6.19, C18-1): a sandbox-uid process
+# outside it fails a concurrent teardown as a containment violation.
+as_user_probe() {
+	local in=()
+	[ "$1" != dep-sandbox ] || in=(systemd-run --quiet --scope --collect --slice="user-$SANDBOX_UID.slice" --)
+	"${in[@]}" sudo -u "$1" /usr/bin/env PATH=/usr/sbin:/usr/bin:/sbin:/bin python3 -I -S -c "$PROBE" "$2" "$3" 2>/dev/null || echo error
+}
 got="$(as_user_probe dep-sandbox 127.0.0.1 "$PROXY_PORT")"
 [ "$got" = open ] && row PASS "control: dep-sandbox reaches 127.0.0.1:$PROXY_PORT" "open" || row FAIL "control: dep-sandbox reaches 127.0.0.1:$PROXY_PORT" "$got"
 nobody_probe() { as_user_probe nobody "$1" "$2"; }
@@ -177,6 +223,29 @@ for U in amp-runner dep-verifier dep-publisher dep-egress; do
 	id "$U" >/dev/null 2>&1 || continue
 	expect_blocked "user $U cannot use the proxy" 127.0.0.1 "$PROXY_PORT" "egress proxy: other local users" userfn
 done
+
+# IPv6 loopback (Phase 2.6.6 finding N1): the proxy is IPv4-only. A listener another local user puts on
+# [::1]:PORT must be unreachable for dep-sandbox (pasta maps the container's IPv6 gateway to ::1). This
+# check starts such a listener itself and expects the "host loopback" drop to count the attempt.
+echo "== proxy port on IPv6 loopback (dep-sandbox must never reach [::1]:$PROXY_PORT) =="
+if [ "$(cat /proc/sys/net/ipv6/conf/lo/disable_ipv6 2>/dev/null)" = 1 ]; then
+	row "N/A" "dep-sandbox cannot reach [::1]:$PROXY_PORT" "IPv6 is disabled on lo (net.ipv6.conf.lo.disable_ipv6=1): no IPv6 loopback path exists"
+else
+	# A-F9 (Phase 2.6.9): the fixture's status file lives in a fresh private directory, never at a name in
+	# /tmp another user could create first.
+	v6dir="$(mktemp -d)"; v6log="$v6dir/fixture"
+	python3 -I -S -c 'import socket, sys, time
+s = socket.socket(socket.AF_INET6); s.bind(("::1", int(sys.argv[1]))); s.listen(); print("ready", flush=True); time.sleep(30)' "$PROXY_PORT" >"$v6log" 2>&1 &
+	V6PID=$!
+	for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q ready "$v6log" 2>/dev/null && break; sleep 0.2; done
+	if grep -q ready "$v6log" 2>/dev/null; then
+		sandbox_v6() { as_user_probe dep-sandbox "$1" "$2"; }
+		expect_blocked "dep-sandbox cannot reach [::1]:$PROXY_PORT (impostor fixture listening)" ::1 "$PROXY_PORT" "host loopback" sandbox_v6
+	else
+		row "NOT TESTED" "dep-sandbox cannot reach [::1]:$PROXY_PORT" "could not start the [::1]:$PROXY_PORT fixture: $(head -c 200 "$v6log")"
+	fi
+	kill "$V6PID" 2>/dev/null; rm -rf "$v6dir"
+fi
 
 echo "== proxy port from outside the host (IPv4 and IPv6) =="
 if [ "$FIXTURE" = 1 ]; then
@@ -194,7 +263,7 @@ if [ "$FIXTURE" = 1 ]; then
 	# Listeners standing in for a proxy bound to every interface (the Phase 2.4 exposure): the proxy
 	# port and a control port on the fixture addresses. Only the firewall can stop the proxy port.
 	CTRL=39$((RANDOM % 900 + 100))
-	python3 - "$PROXY_PORT" "$CTRL" "$v6" >/dev/null 2>&1 <<'EOF' &
+	python3 -I -S - "$PROXY_PORT" "$CTRL" "$v6" >/dev/null 2>&1 <<'EOF' &
 import socket, sys, threading
 port, ctrl, v6 = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3] == "1"
 addrs = [("198.18.233.1", port), ("198.18.233.1", ctrl)] + ([("fdde:9a:1::1", port), ("fdde:9a:1::1", ctrl)] if v6 else [])
@@ -207,7 +276,7 @@ threading.Event().wait(120)
 EOF
 	FIX_PID=$!
 	sleep 1
-	ext_probe() { ip netns exec "$NS" python3 -c "$PROBE" "$1" "$2" 2>/dev/null || echo error; }
+	ext_probe() { ip netns exec "$NS" python3 -I -S -c "$PROBE" "$1" "$2" 2>/dev/null || echo error; }
 	got="$(ext_probe 198.18.233.1 "$CTRL")"
 	if [ "$got" = open ]; then
 		row PASS "control: external client reaches the host (IPv4, port $CTRL)" "open"
@@ -225,7 +294,11 @@ EOF
 			row INCONCLUSIVE "control: external client reaches the host (IPv6)" "$got"
 		fi
 	else
-		row "NOT TESTED" "external client, IPv6" "IPv6 disabled on this host"
+		if [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" = 1 ]; then
+			row "N/A" "external client, IPv6" "IPv6 disabled on this host"
+		else
+			row "NOT TESTED" "external client, IPv6" "could not set up the IPv6 fixture"
+		fi
 	fi
 	kill "$FIX_PID" 2>/dev/null || true; FIX_PID=""
 	ip netns del "$NS"; ip link del "dnc-h$$" 2>/dev/null || true
@@ -241,7 +314,7 @@ echo "== sandbox -> host services =="
 # probes of ports nobody listens on sometimes emit no host-side packet at all, so their rows below
 # can be INCONCLUSIVE; this fixture is the conclusive one.)
 LPORT=4$((RANDOM % 9000 + 1000))
-python3 - "$LPORT" >/dev/null 2>&1 <<'PYEOF' &
+python3 -I -S - "$LPORT" >/dev/null 2>&1 <<'PYEOF' &
 import socket, sys, threading
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()
 threading.Thread(target=lambda: [s.accept()[0].close() for _ in iter(int, 1)], daemon=True).start()
@@ -344,7 +417,7 @@ podman_r network rm -f "$TAG-net" >/dev/null 2>&1 || true
 leftover="$(podman_r ps -a --filter label=dep.netcheck=1 --format '{{.Names}}' || true)"
 [ -z "$leftover" ] && row PASS "no probe containers left behind" "ok" || row FAIL "no probe containers left behind" "$leftover"
 
-echo "---- PASS $NPASS, FAIL $NFAIL, INCONCLUSIVE $NINC, NOT TESTED $NNT"
+echo "---- PASS $NPASS, FAIL $NFAIL, INCONCLUSIVE $NINC, NOT TESTED $NNT, N/A $NNA, WARN $NWARN"
 if [ "$NFAIL" -gt 0 ]; then echo "RESULT: FAIL"; exit 1; fi
-if [ "$NINC" -gt 0 ]; then echo "RESULT: INCONCLUSIVE (no failure, but some rows prove nothing; see above)"; exit 3; fi
+if [ "$NINC" -gt 0 ] || [ "$NNT" -gt 0 ]; then echo "RESULT: INCONCLUSIVE (no failure, but some rows prove nothing or did not run; see above)"; exit 3; fi
 echo "RESULT: PASS"

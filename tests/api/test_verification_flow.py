@@ -40,7 +40,7 @@ from dep_api.verifier.verify import Verifier
 
 RUNTIME = "docker"
 IMAGE = "dep-verifier-test:1"
-DB_IMAGE = "pgvector/pgvector:pg16"
+DB_IMAGE = (Path(__file__).resolve().parents[2] / "infrastructure/verifier/db-image.ref").read_text().strip()
 TESTS = Path(__file__).resolve().parents[1]
 
 

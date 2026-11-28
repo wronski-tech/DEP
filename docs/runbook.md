@@ -115,8 +115,15 @@ sudo apt-get install --no-install-recommends podman crun uidmap passt slirp4netn
   netavark aardvark-dns nftables xfsprogs        # plus uv
 sudo /opt/dep/infrastructure/security/check-podman-compat.sh                                   # must exit 0
 sudo /opt/dep/infrastructure/security/setup-sandbox-fs.sh --device /dev/sdb --format --apply   # XFS + quotas
+sudo /opt/dep/infrastructure/verifier/install-verifier.sh --dep-checkout /opt/dep --preflight-only   # read-only
 sudo /opt/dep/infrastructure/verifier/install-verifier.sh --dep-checkout /opt/dep
 ```
+
+The installer's first step is a read-only preflight: it lists every problem it finds and changes nothing
+(no package, user, file, firewall rule or unit) unless all checks pass (Phase 2.6.7). On a clean Ubuntu
+24.04 it creates `/usr/local/libexec` (root:root 0755), after checking `/usr/local`. `uv` must be a
+root-owned binary in a root-owned directory (`/usr/bin/uv`, `/usr/local/bin/uv`, `/root/.local/bin/uv` or
+`/root/.cargo/bin/uv`); root's commands never come from `/usr/local` otherwise.
 
 `install-verifier.sh` creates `dep-verifier`, `dep-sandbox` (rootless Podman, no credentials),
 `dep-egress` and `dep-publisher`, refuses unsafe group memberships, generates the verifier's read-only
@@ -136,12 +143,18 @@ enables (does not start) `dep-verifier`, `dep-publisher` and `dep-egress`.
 3. Record the AppArmor decision (docs/execution-plane.md, section 10): leave the default `required`
    (preflight fails; no deployment) or write `DEP_APPARMOR_POLICY=accept-unconfined` to
    `/etc/dep-verifier/host-policy.env` after the risk is accepted.
-4. `sudo systemctl start dep-egress` (it listens on 127.0.0.1:3128 only), then all must pass:
+4. `sudo systemctl start dep-egress.socket dep-egress.service` (systemd holds 127.0.0.1:3128 for the
+   proxy, socket activation), then all must pass:
    `check-host.sh` (exit 0; 3 means a critical control was not tested), `check-sandbox.sh`,
    `check-network.sh --control-plane <cx33-ip>:443 --control-plane <cx33-ip>:22` (`RESULT: PASS`;
    `INCONCLUSIVE` is not a pass) (in `infrastructure/security/`).
-5. `sudo systemctl start dep-verifier dep-publisher`; `journalctl -u dep-verifier -u dep-publisher -f`
-   shows `verifier started` and `publisher started`.
+5. `sudo systemctl start dep-verifier dep-publisher` (dep-verifier is bound to `dep-egress.socket`: stopping
+   the socket stops the verifier too; start the socket first after any such stop); `journalctl -u dep-verifier -u dep-publisher -f`
+   shows `verifier started` and `publisher started`. The verifier first runs `check-host.sh` as a
+   preflight gate (`ExecStartPre`); a FAIL or an untested critical control keeps it stopped, with the
+   failing rows in its journal.
+
+Before the first real task, validate the host with docs/phase-2.6-host-validation.md (Stages 1 to 7).
 
 ## 4. Control plane on hetzner-cx33-helsinki (Coolify)
 
@@ -239,9 +252,102 @@ Test a restore into a scratch database at least once:
 - Stop verification or publication: `systemctl stop dep-verifier` (a claimed run stops heartbeating; the
   API reaper returns it to `pending` or fails it after the attempt limit) and `systemctl stop dep-publisher`
   (nothing is pushed; a waiting publication fails after `DEP_VERIFICATION_PENDING_TIMEOUT_MINUTES`,
-  default 120). Unclaimed verifications fail after the same timeout. Leftover sandboxes:
-  `sudo -u dep-verifier env CONTAINER_HOST=unix:///run/dep-sandbox/podman.sock podman --remote ps -a --filter label=dep.verifier=1`
-  (the verifier removes them when it starts). Stop all sandbox networking at once: `systemctl stop dep-egress`.
+  default 120). Unclaimed verifications fail after the same timeout. Every stop of dep-verifier, also a
+  crash or SIGKILL, runs `/usr/local/libexec/dep/sandbox-cleanup.sh` as root (`ExecStopPost`; rewritten
+  2.6.13): it kills every process with dep-sandbox's uid or one of its subordinate uids, anywhere on the
+  host, plus the user-manager cgroup subtree, and exits 0 only when none is left. Exit 1 means survivors
+  (listed), exit 3 means it cannot tell (identity not consistent, cgroup or /proc unreadable). Until a
+  cleanup exits 0 the marker `/run/dep-sandbox-kill-pending` stays and neither the verifier nor
+  dep-sandbox's user manager can start (2.6.15); `check-host.sh` row `kill-pending` shows it. Do not delete
+  the marker by hand: rerun the cleanup. The next verifier start restores a clean Podman. List leftover
+  containers (reclaimed by the next start):
+  `sudo -u dep-verifier env CONTAINER_HOST=unix:///run/dep-sandbox/podman.sock podman --remote ps -a --filter label=dep.verifier=1`.
+- Sandbox procedures (Phase 2.6.9, B-F5). `systemctl stop dep-egress` alone does NOT stop egress: systemd
+  keeps holding 127.0.0.1:3128 for `dep-egress.socket` and starts the proxy again on the next connection.
+  - Normal stop of verification: `systemctl stop dep-verifier`. Check: `sudo /usr/local/libexec/dep/sandbox-cleanup.sh`
+    exits 0 (it leaves dep-sandbox's user manager stopped; the next verifier start brings it back through
+    the gate). Do not run `systemctl --user -M dep-sandbox@ …` to look: it starts the manager (B12-F1).
+  - Stop the egress path: `systemctl stop dep-egress.socket dep-egress.service`. Stopping the socket first
+    stops dep-verifier (`BindsTo`), whose cleanup kills dep-sandbox's whole subtree before the port is released.
+  - Emergency, all sandbox activity: `systemctl stop dep-verifier dep-egress.socket dep-egress.service`,
+    then `sudo /usr/local/libexec/dep/sandbox-cleanup.sh` and confirm it exits 0. Keep
+    the firewall: with the table loaded, a surviving dep-sandbox process can open new flows only to the (now
+    closed) proxy port and DNS; established flows are accepted only if this table admitted them (2.6.15). A
+    flow opened while the table was absent is dropped once the table is back, but the process itself is only
+    gone after a cleanup that exits 0. **If the cleanup exits non-zero**: leave the firewall in place, read the
+    surviving pids and uids (or the reason for "cannot tell") it printed, find who keeps starting them,
+    and only then proceed. Removing the firewall while the cleanup is failing would
+    expose a surviving dep-sandbox process to the network.
+  - Firewall rollback: stop the verifier, then `sudo infrastructure/security/nftables/rollback-firewall.sh`.
+    It refuses unless the verifier is inactive or failed (`--force` stops it), takes the lifecycle lock
+    `/run/dep-sandbox-lifecycle.lock` and deletes the table only after containment is verified (2.6.19): the
+    containment cgroup `user-<uid>.slice` is empty, no sandbox process was found outside it, and no setuid
+    path exists (see "Setuid exposure"). Stopping `dep-sandbox-firewall.service` does the same
+    (`--remove-firewall`) and leaves the table when it fails. Both also remove a maintenance marker an earlier
+    `--maintenance` rollback left (2.6.19, C18-3; on 2.6.17 a plain rollback kept it and the manager could
+    start without the table). Afterwards dep-sandbox's user manager cannot start (its gate needs the table), so linger,
+    logins and `systemctl --user -M dep-sandbox@` fail instead of bringing the sandbox back unfiltered.
+  - Maintenance (pulling images as dep-sandbox): `rollback-firewall.sh --maintenance` leaves the marker
+    `/run/dep-sandbox-maintenance`; with it the manager gate lets dep-sandbox's manager start without the
+    table, the verifier gate never does. End it with `install-firewall.sh --apply`: it writes
+    `/run/dep-sandbox-kill-pending` before it waits for the lifecycle lock, **loads the table first, then
+    kills** every sandbox process (so nothing runs unfiltered between kill and load; every apply kills, since
+    2.6.17), and removes both markers only after the kill is verified. If it hangs, fails or is interrupted
+    at any point, the gates stay closed; rerun it with the same options. It answers "already installed;
+    nothing to do" only when the installed files are what it would write, no marker exists **and** the gate
+    passes (2.6.17, B16-F1: a rules file written but never loaded is reloaded). A reboot clears both markers
+    (`/run`) and the boot loads the installed rules.
+    Flows opened during maintenance do not survive the reload: the kill each apply runs right after loading
+    the table first revokes every conntrack admission and marks every flow of a sandbox socket touched (2.6.19,
+    C18-2/C18-6), so neither an old admission nor data a maintenance connection still had queued leaves after
+    the kill; a sandbox socket left without a conntrack entry is destroyed, and if that fails the apply fails
+    closed. A process that survived would still be filtered like any other sandbox process, but the kill is
+    what ends it.
+  - Lifecycle states: firewall loaded (gates pass) → teardown holding the lock (verifier starts wait, a
+    manager start fails at once) → kill pending (gates refuse) → no table (gates refuse; no maintenance
+    marker) → maintenance (manager only; only `rollback-firewall.sh --maintenance` enters it) → firewall
+    reloaded (table loaded, then kill, then markers removed, then gates pass). Every teardown finishes within
+    270 s, below the units' `TimeoutStopSec=300`; a per-uid kill that cannot fit in what is left (it costs
+    uids × processes) does not start and the teardown fails closed (2.6.19, C18-7).
+  - Account changes: deleting or recreating dep-sandbox makes the identity MISSING or MISMATCH; editing
+    `/etc/subuid` or `/etc/subgid` for it makes it STALE (2.6.15). In every case the gates refuse, the
+    cleanup exits 3 and the firewall stays; a new range is NOT in the table until you reinstall, so do it
+    right after the change: **first** `install-firewall.sh --apply` (records the new identity, refuses
+    overlapping, shared or group-covering ranges, reloads, and kills by the recorded set: every uid or range
+    the old identity had and the new one lacks, the old primary gid included since 2.6.19, is kept as
+    *retired* and is part of that set, still filtered and killed, 2.6.17), **then** `sandbox-cleanup.sh` to
+    confirm exit 0.
+  - Retiring a removed range for good (before it may go to another account, which is refused while it is
+    retired): `install-firewall.sh --apply --retire-old-ranges`. It kills and verifies the whole recorded
+    set, then searches every mounted filesystem, `nosuid` ones included (a mount can be remounted later), and
+    directories hidden under other mounts, for setuid/setgid files owned by the ranges or gids being retired;
+    it refuses while one exists (remove it, then rerun), while a filesystem or directory cannot be searched,
+    or when the kill fails, and only then drops the ranges. Filesystems that are not mounted at that moment
+    are not searched: do not retire a range while a disk that held sandbox files is detached. A refused run
+    leaves the kill-pending marker; any successful rerun clears it.
+  - Setuid exposure (2.6.19, C18-1; a host requirement, `check-host.sh` row `sandbox-setuid`, critical): no
+    teardown succeeds, so no marker is cleared and no firewall removed, while the sandbox could create or use a
+    setuid file: on every filesystem that some mount exposes without `nosuid` there must be no file or directory
+    owned by a sandbox uid, no setgid file or group-writable directory of a sandbox gid, and no directory
+    dep-sandbox can reach and write. On Ubuntu that means `/tmp`, `/var/tmp` and `/var/crash` as `nosuid`
+    tmpfs (or separate `nosuid` filesystems), dep-sandbox's home on a `nosuid` filesystem (for example under
+    the sandbox filesystem), and `/dev/shm`, `/run` as Ubuntu mounts them (`nosuid`). A `nosuid` bind of a
+    directory is not enough while the same filesystem is mounted elsewhere without it. Why: a sandbox process
+    that can switch between its uids through setuid files outruns any per-uid kill, and another user running
+    a sandbox-owned setuid file is the one way sandbox code gets outside its containment cgroup.
+  - Containment (2.6.19, C18-1): everything dep-sandbox runs is in the cgroup `user-<uid>.slice` (its user
+    manager, and the commands `install-verifier.sh` and `check-network.sh` run as it). Never run anything as
+    dep-sandbox another way (`sudo -u`, `runuser`, cron): a teardown that finds a sandbox process outside the
+    slice kills it and fails (exit 3) as a containment violation; rerun it once nothing is started that way.
+  - dep-sandbox must not log in: nologin shell, locked password, `DenyUsers dep-sandbox` in sshd, listed
+    in `/etc/cron.deny` and `/etc/at.deny` (install-verifier.sh adds the last two; check-host.sh checks all).
+  - Concurrency: lifecycle steps are serialized by the lock, but the teardown still kills every container
+    dep-sandbox runs, so do not start a network or sandbox
+    diagnostic (`check-network.sh`, `check-sandbox.sh`) or a Stage 6 validation while a stop, rollback or
+    another run is in progress; the verifier runs one job at a time, and diagnostics must be serialized with
+    it by the operator (B10-F4).
+  - Recovery: `systemctl start dep-sandbox-firewall dep-egress.socket dep-egress.service`, run
+    `check-host.sh`, `check-sandbox.sh` and `check-network.sh`, then `systemctl start dep-verifier`.
 - Rotate `DEP_VERIFIER_TOKEN` / `DEP_PUBLISHER_TOKEN`: change on the API and in the matching env file on
   the execution host, then restart the API and the service.
 - Update the sandbox image or base images: docs/execution-plane.md, section 15 (the firewall blocks

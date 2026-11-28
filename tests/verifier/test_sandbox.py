@@ -227,6 +227,10 @@ def test_runtime_options_for_rootless_podman_are_rendered() -> None:
     assert ("--security-opt", "seccomp=/etc/dep-verifier/seccomp.json") in pairs
     assert ("--security-opt", "no-new-privileges") in pairs and ("--cap-drop", "ALL") in pairs
     assert "--annotation" in args and "run.oci.keep_original_groups=1" in args and "--group-add" not in args
+    # B-F1 (2.6.9): conmon kills the container itself when nobody is left to (default limit 1800 s + grace).
+    assert ("--timeout", "1860") in pairs
+    assert "--timeout" not in ContainerRuntime("docker").create_args(
+        RunSpec(image=IMAGE, command="true", name_prefix="x"), "x")       # Docker has no such option
     assert rt._env()["CONTAINER_HOST"] == "unix:///run/dep-sandbox/podman.sock"
     assert rt.tmpfs_owned("/d", "999", "999", "rw,mode=0700") == "/d:rw,mode=0700,U"
     assert ContainerRuntime("docker").tmpfs_owned("/d", "999", "999", "rw") == "/d:rw,uid=999,gid=999"

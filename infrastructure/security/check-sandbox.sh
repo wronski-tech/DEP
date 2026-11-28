@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Sandbox smoke test for the DEP execution host (docs/execution-plane.md, "Acceptance").
 #
 # Starts containers through the dep-sandbox Podman socket with the verifier's own flags (see
@@ -14,6 +14,8 @@
 #
 # Exit code 1 when any check fails. Removes everything it creates, also on failure.
 set -uo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin   # fixed: root never looks up commands in /usr/local or the caller's PATH
+[ "$EUID" != 0 ] || { export HOME=/root; unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR CONTAINERS_CONF CONTAINERS_STORAGE_CONF CONTAINERS_REGISTRIES_CONF CONTAINER_HOST CONTAINER_CONNECTION DOCKER_HOST REGISTRY_AUTH_FILE TMPDIR; }   # A6: root never reads a service user's HOME/XDG/containers config
 
 IMAGE="localhost/dep-sandbox-photonics:1"
 PROXY=""
@@ -30,7 +32,7 @@ while [ $# -gt 0 ]; do
 	*) echo "unknown argument: $1" >&2; exit 2 ;;
 	esac
 done
-[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 2; }
+[ "$EUID" = 0 ] || { echo "run as root" >&2; exit 2; }
 if [ -z "$PROXY" ]; then
 	PROXY="$(sed -n 's|^DEP_VERIFIER_EGRESS_PROXY=http://||p' /etc/dep-verifier/verifier.env 2>/dev/null | tail -1)"
 	[ -n "$PROXY" ] || PROXY="$(ip -4 route show default | awk '{print $3; exit}'):3128"
@@ -46,7 +48,7 @@ SUID="$(id -u dep-sandbox)"
 TAG="dep-smoke-$$"
 RUN="$WORK/$TAG"
 FAILED=0
-pr() { sudo -u dep-verifier -H env CONTAINER_HOST="$SOCKET" podman --remote "$@"; }
+pr() { sudo -u dep-verifier -H /usr/bin/env PATH=/usr/sbin:/usr/bin:/sbin:/bin CONTAINER_HOST="$SOCKET" podman --remote "$@"; }
 row() { printf '%-5s %-55s %s\n' "$1" "$2" "$3"; [ "$1" != FAIL ] || FAILED=1; }
 check() { # description condition-result detail
 	if [ "$2" = 0 ]; then row PASS "$1" "$3"; else row FAIL "$1" "$3"; fi

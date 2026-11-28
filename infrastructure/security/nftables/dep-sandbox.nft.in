@@ -2,18 +2,27 @@
 # DEP execution plane: egress policy for sandbox containers and inbound protection of the egress proxy
 # (docs/execution-plane.md, "Network").
 #
-# Template rendered by install-firewall.sh (SANDBOX_UID, PROXY_PORT, DNS_SERVERS_V4,
-# DNS_SERVERS_V6_ELEMENTS, each between @ signs). It owns only the table `inet dep_sandbox` and never
+# Template rendered by install-firewall.sh (SANDBOX_UID, SANDBOX_UIDS, VERIFIER_UID, PROXY_PORT,
+# DNS_SERVERS_V4, DNS_SERVERS_V6_ELEMENTS, each between @ signs). It owns only the table `inet dep_sandbox` and never
 # touches any other table, so it coexists with ufw, Docker, Hetzner's or an admin's own rules. Loading it
 # again replaces the table atomically (the `table` + `delete table` + `table` sequence below, in one
 # nft transaction), which makes it idempotent. The `inet` family covers IPv4 and IPv6 with every rule.
+# A file that fails to load changes nothing (one transaction), so a broken set can never leave a partial table.
 #
 # Why by UID: every packet a rootless Podman container sends leaves the host from a process owned by
 # dep-sandbox (pasta for network checks; nothing for --network none; netavark internal networks are
-# inside dep-sandbox's namespace and have no route out). So "socket owner is dep-sandbox" covers the
-# containers and nothing else; the verifier, publisher and agent run as other users.
+# inside dep-sandbox's namespace and have no route out). The verifier, publisher and agent run as other users.
+# The sandbox is not one uid but a set (A12-F1, Phase 2.6.13): dep-sandbox owns subordinate uid ranges
+# (/etc/subuid) and the setuid newuidmap lets it run processes as any of them -- in a user namespace that
+# stays in the host's network namespace, so their sockets reach this table with a subordinate skuid
+# (`meta skuid` is the socket's kernel uid). Earlier versions accepted every socket whose owner was not
+# the primary uid, which let such a process past the whole policy (reproduced: uid 400000 reached loopback
+# and the internet). The set sandbox_uids holds the primary uid and EVERY subordinate range, read and
+# validated by root at install time (sandbox-identity.sh, also the identity file the teardown uses); every
+# rule below treats all of them as the sandbox. Only the primary uid may use the proxy and DNS (pasta, which
+# carries all container traffic, runs as it); a subordinate-uid socket has no allowed destination at all.
 #
-# The egress proxy (dep-egress) listens on 127.0.0.1:PROXY_PORT only. Containers reach it through
+# The egress proxy (dep-egress) listens on 127.0.0.1:PROXY_PORT only (IPv4; systemd holds the socket). Containers reach it through
 # pasta's gateway mapping (containers.conf `--map-gw`: the container's gateway address is translated
 # to the host's loopback), so pasta, as dep-sandbox, connects to 127.0.0.1:PROXY_PORT over "lo".
 #
@@ -31,7 +40,32 @@
 #   - everything else is dropped and counted: the internet directly, private ranges, the host's own
 #     addresses, link-local and the metadata service, the Control Plane.
 # Inbound to dep-sandbox: rootless containers cannot publish ports without pasta -t, which the verifier
-# never uses; the input chain still drops new connections to sockets owned by dep-sandbox.
+# never uses. As defence in depth, dep-sandbox sockets never answer a connection someone else opened:
+# their replies (conntrack direction "reply", which includes the SYN-ACK of a listener) are dropped in the
+# output chain. (Phase 2.6.9, B-F4: the earlier input-chain rule matched nothing, because an inbound
+# packet has no local socket at the input hook.)
+# Validation API port 18999 (run-photonics-validation.sh's stand-in, validation only): only dep-verifier
+# and root may connect (B-F2, Phase 2.6.9), so no other local user can occupy the stand-in's connection
+# slots or trigger its socket activation.
+# Conntrack marks (Phase 2.6.15, A14-F1/A14-F3; 2.6.17, A16-F1/F2/F3). Conntrack keys on addresses and ports,
+# not on sockets, so a sandbox socket must never ride on a flow this table did not admit. Bits of the flow's ct
+# mark used here (only root components set ct marks; check-host.sh warns when another table uses them):
+#   0x02000000        admitted: the proxy or DNS accept let the flow's first packet out;
+#   0x00f00000        the admission generation (install-firewall.sh increments it on every apply, mod 16). Defence in
+#                     depth only since 2.6.19 (C18-2: 4 bits wrap after 16 applies): what revokes old admissions is the
+#                     teardown's conntrack step (sandbox-cleanup.sh), which on every kill, and so on every apply, clears
+#                     the admitted bit of every existing entry and marks it touched;
+#   0x04000000        touched: some packet of the flow came from a sandbox socket.
+# Established sandbox traffic is accepted only with the current admission (@ADMIT_MARK@); RELATED never: no
+# sandbox socket has legitimate related traffic at the output hook, and a related flow inherits its master's
+# mark, so a conntrack helper on the proxy flow would otherwise admit a connection to any local port (A16-F1).
+# The primary and subordinate uids are one principal: a subordinate uid reusing the primary uid's admitted DNS
+# flow gains nothing the sandbox does not already have.
+# Packets without a socket carry no skuid and match no skuid rule: the kernel's neighbour discovery and MLD
+# (untracked, never touched) must leave by the chain's policy (B14-F6). But a sandbox socket's own data also
+# leaves without a socket once the socket is orphaned (close() or process death: queued data, retransmissions,
+# FIN; A16-F2). The last rule drops a socketless packet of a touched flow that is not admitted in this
+# generation; untouched flows (other users, NDP, MLD) are never affected.
 # Every rule has an inline counter and a comment: check-network.sh reads the counters to prove that a
 # refused probe was dropped by this table and not lost for another reason.
 
@@ -39,6 +73,12 @@ table inet dep_sandbox
 delete table inet dep_sandbox
 
 table inet dep_sandbox {
+	# Every uid dep-sandbox can run code as: its own and all its subordinate ranges (A12-F1).
+	set sandbox_uids {
+		typeof meta skuid
+		flags interval
+		elements = { @SANDBOX_UIDS@ }
+	}
 	set dns4 {
 		type ipv4_addr
 		elements = { @DNS_SERVERS_V4@ }
@@ -51,29 +91,50 @@ table inet dep_sandbox {
 	chain output {
 		type filter hook output priority filter - 10; policy accept;
 
-		# The proxy is for the sandbox only: no other local user may open it.
+		# The proxy is for the sandbox's primary uid only (pasta): no other local user, and no subordinate
+		# uid, may open it.
 		oifname "lo" tcp dport @PROXY_PORT@ ct state new meta skuid != @SANDBOX_UID@ counter drop comment "egress proxy: other local users"
+		# The validation stand-in API is for the verifier (and root) only.
+		oifname "lo" tcp dport 18999 ct state new meta skuid != { 0, @VERIFIER_UID@ } counter drop comment "validation api: other local users"
 
-		meta skuid != @SANDBOX_UID@ accept
+		meta skuid != @sandbox_uids accept
 
-		ct state established,related accept
+		# Every flow a sandbox socket sends on is touched (see the last rule).
+		meta skuid @sandbox_uids ct mark set ct mark or 0x04000000
 
-		# The egress proxy on the host's loopback: the only open local port.
-		oifname "lo" tcp dport @PROXY_PORT@ counter accept comment "egress proxy"
-		oifname "lo" counter drop comment "host loopback"
+		# A sandbox socket answering a connection someone else opened (inbound): dropped. skuid is
+		# repeated on purpose: packets without a socket (kernel RSTs, time-wait ACKs) also reach this point,
+		# and they must keep their old path.
+		meta skuid @sandbox_uids ct direction reply counter drop comment "inbound to sandbox sockets"
 
-		# Name resolution through the configured resolvers only.
-		ip daddr @dns4 meta l4proto { udp, tcp } th dport 53 counter accept comment "dns4"
-		ip6 daddr @dns6 meta l4proto { udp, tcp } th dport 53 counter accept comment "dns6"
+		# Established: only flows this table admitted in this generation (marked below). Related: never.
+		meta skuid @sandbox_uids ct state established ct mark and 0x02f00000 == @ADMIT_MARK@ accept
+		meta skuid @sandbox_uids ct state established,related counter drop comment "sandbox flow not admitted by this table"
 
-		# Everything else, including the internet: the network checks go through the proxy.
-		counter drop comment "everything else"
+		# The egress proxy on the host's IPv4 loopback: the only open local port. IPv4 only (Phase 2.6.7):
+		# the proxy's socket is 127.0.0.1:PROXY_PORT, held by systemd; [::1]:PROXY_PORT is nobody's, so any
+		# local user could bind it, and pasta maps the container's IPv6 gateway to ::1. IPv6 loopback
+		# therefore falls through to the "host loopback" drop below.
+		# Only the primary uid's own socket is admitted (2.6.19, A18-F12: a socketless packet must not be re-stamped).
+		oifname "lo" meta nfproto ipv4 ip daddr 127.0.0.1 tcp dport @PROXY_PORT@ meta skuid @SANDBOX_UID@ ct mark set ct mark and 0xfd0fffff or @ADMIT_MARK@ counter accept comment "egress proxy"
+		oifname "lo" meta skuid @sandbox_uids counter drop comment "host loopback"
+
+		# Name resolution through the configured resolvers only, for the primary uid (pasta forwards
+		# container DNS as it).
+		meta skuid @SANDBOX_UID@ ip daddr @dns4 meta l4proto { udp, tcp } th dport 53 ct mark set ct mark and 0xfd0fffff or @ADMIT_MARK@ counter accept comment "dns4"
+		meta skuid @SANDBOX_UID@ ip6 daddr @dns6 meta l4proto { udp, tcp } th dport 53 ct mark set ct mark and 0xfd0fffff or @ADMIT_MARK@ counter accept comment "dns6"
+
+		# Everything else, including the internet and every subordinate-uid socket: the network checks go
+		# through the proxy.
+		meta skuid @sandbox_uids counter drop comment "everything else"
+
+		# Socketless packets of a flow a sandbox socket touched and this generation did not admit (A16-F2).
+		ct mark and 0x04000000 == 0x04000000 ct mark and 0x02f00000 != @ADMIT_MARK@ counter drop comment "socketless packet of an unadmitted sandbox flow"
 	}
 
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
 		# The egress proxy port is never open from outside the host, IPv4 or IPv6.
 		iifname != "lo" tcp dport @PROXY_PORT@ counter drop comment "egress proxy from outside"
-		ct state new meta skuid @SANDBOX_UID@ counter drop comment "inbound to sandbox sockets"
 	}
 }

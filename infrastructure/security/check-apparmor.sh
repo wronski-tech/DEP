@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # AppArmor state of the execution host and of sandbox containers (docs/execution-plane.md, "AppArmor").
 # Read-only; used by check-host.sh (host state) and check-sandbox.sh (label seen inside a container).
 #
@@ -19,6 +19,8 @@
 #                        no profile and refuses named ones (podman#15874), so containers are unconfined.
 # --root prefixes /sys and /proc paths (tests); --os-id overrides ID from /etc/os-release.
 set -uo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin   # fixed: root never looks up commands in /usr/local or the caller's PATH
+[ "$EUID" != 0 ] || { export HOME=/root; unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR CONTAINERS_CONF CONTAINERS_STORAGE_CONF CONTAINERS_REGISTRIES_CONF CONTAINER_HOST CONTAINER_CONNECTION DOCKER_HOST REGISTRY_AUTH_FILE TMPDIR; }   # A6: root never reads a service user's HOME/XDG/containers config
 
 POLICY=required ROOT="" OS_ID="" LABEL="" HAVE_LABEL=0
 while [ $# -gt 0 ]; do
@@ -32,7 +34,9 @@ while [ $# -gt 0 ]; do
 done
 case "$POLICY" in required|accept-unconfined) ;; *) echo "invalid policy: $POLICY" >&2; exit 2 ;; esac
 [ -n "$OS_ID" ] || OS_ID="$(. /etc/os-release 2>/dev/null; echo "${ID:-}")"
-row() { printf '%s|%s|%s\n' "$1" "$2" "$3"; }
+FAILED=0
+# One line per row, also when a value in the message spans lines.
+row() { printf '%s|%s|%s\n' "$1" "$2" "${3//$'\n'/ }"; [ "$1" = FAIL ] && FAILED=1; return 0; }
 
 enabled="$(cat "$ROOT/sys/module/apparmor/parameters/enabled" 2>/dev/null || echo absent)"
 lsm="$(cat "$ROOT/sys/kernel/security/lsm" 2>/dev/null)"
@@ -74,3 +78,4 @@ elif [ "$POLICY" = accept-unconfined ]; then
 else
 	row FAIL apparmor-containers "not enforced, policy required: $unconfined_msg${LABEL:+; label: $LABEL}"
 fi
+exit "$FAILED"   # 0: no FAIL row; 1: a FAIL row (check-host.sh validates the pair)

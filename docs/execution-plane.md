@@ -127,6 +127,8 @@ networks, which is why the sandbox is blocked from the Control Plane by firewall
 
 **This is a procedure for the administrator of the real host. Nothing here was executed on a Hetzner
 server in this project; Phase 2.5 ran the scripts only in the orb and in a disposable Ubuntu container.**
+The Phase 2.6 validation runbook (docs/phase-2.6-host-validation.md) wraps these steps in stages with
+read-only inspection first, approvals and evidence for each operation.
 
 All commands as root on the execution host, from a root-owned DEP checkout at `/opt/dep` (not under
 `/home`, which the units hide). Each script is idempotent and stops on the first error.
@@ -152,21 +154,96 @@ All commands as root on the execution host, from a root-owned DEP checkout at `/
    default gateway, units enabled but not started).
 9. **Configure firewall and proxy**: `install-verifier.sh` already ran `install-firewall.sh --apply --yes`;
    review `nft list table inet dep_sandbox`; fill tokens and fork settings (Admin), add the Control Plane
-   address to `DEP_VERIFIER_EGRESS_CANARIES` and `DEP_EGRESS_DENY_NETWORKS`; `systemctl start dep-egress`.
+   address to `DEP_VERIFIER_EGRESS_CANARIES` and `DEP_EGRESS_DENY_NETWORKS`; `systemctl start dep-egress.socket
+   dep-egress.service` (the proxy is socket-activated: systemd holds 127.0.0.1:3128, Phase 2.6.5).
 10. **Run host checks**: `check-host.sh` must exit 0 (1 = a FAIL, 3 = a critical control NOT TESTED).
+    `dep-verifier.service` runs the same check as a fail-closed `ExecStartPre` gate before every start,
+    after a checkout trust check (`/usr/local/libexec/dep/check-checkout-trust.sh`, a copy installed by
+    `install-verifier.sh` outside the checkout): the checkout must be root-owned and nothing in it or on
+    its path writable by group or others, because the gate runs its code as root.
+
+**How the root scripts find programs (Phase 2.6.7).** Software under `/usr/local` is outside the package
+manager, and on some systems (Debian's `staff` group setup, the orb's 777 directories) others can write
+it. So:
+- Every root script sets a fixed `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, or `trusted_path`, which keeps only
+  root-owned directories nobody else can write and always drops `/usr/local/*`. The scripts compare bash's
+  `$EUID` to tell whether they run as root, never the output of a looked-up `id`.
+- `sudo -u USER` always runs `/usr/bin/env PATH=/usr/sbin:/usr/bin:/sbin:/bin COMMAND`: sudo's
+  `secure_path` (Ubuntu's default too) starts with `/usr/local/sbin:/usr/local/bin`, so a bare command name
+  after `sudo -u` could run a planted `test`, `podman`, `python3` or `git` as a service user (A2).
+- Podman's helpers (`netavark`, `aardvark-dns`, `catatonit`) are looked up only in `/usr/libexec/podman`
+  and `/usr/lib/podman`, the order `/etc/dep-sandbox/containers.conf` pins for Podman itself
+  (`helper_binaries_dir`, with `conmon_path` and `[engine.runtimes] crun = ["/usr/bin/crun"]`), so the
+  compatibility check judges the binary Podman runs (Phase 2.6.9, A-F4; before, Podman's default list
+  started with `/usr/local/libexec/podman`, which was never checked). The first existing helper is judged
+  and there is no fallback: an untrusted one is a FAIL. Every symlink hop and its directory must be
+  trusted (A-F8). Any helper or runtime under `/usr/local/{libexec,lib}/podman` or `/usr/local/bin` is a
+  FAIL (`helper-shadow`). `DEP_PODMAN_HELPER_DIRS` (for unprivileged tests) is ignored as root (A1).
+- Right after its PATH line every root script sets `HOME=/root` and unsets `XDG_*`, `CONTAINERS_*`,
+  `CONTAINER_HOST`, `DOCKER_HOST`, `REGISTRY_AUTH_FILE` and `TMPDIR`, so root's `podman --version` in the
+  preflight never reads `/var/lib/dep-verifier/.config/containers/containers.conf` (the unit sets
+  `HOME=/var/lib/dep-verifier`, which also reaches its `+` ExecStartPre commands) (A6).
+- The verifier and publisher units use `PATH=/usr/bin:/bin`.
+- `uv` is looked up explicitly by the installer (`/usr/bin/uv`, `/root/.local/bin/uv`, `/root/.cargo/bin/uv`)
+  through `trusted_exec` (`trusted-path.sh`): the candidate, every symlink hop, every directory on the way
+  and the final file must be root-owned and not group/other-writable, no hop may contain `..`, nothing may
+  resolve under `/usr/local`, and the installer runs the canonical path it returns, judged again right
+  before `uv sync` (Phase 2.6.9, A-F3: before, a symlink in a writable `/usr/local/bin` passed and could be
+  swapped before root ran it). `trusted_path` compares and returns canonical (`realpath`) entries, so
+  `//usr/local/bin`, `/usr//local/bin` or a symlink to `/usr/local/bin` is dropped too (A-F5).
+
+**Installer order (Phase 2.6.7, A4).** `install-verifier.sh` first runs a read-only preflight that checks
+everything it can before changing anything (root, checkout and its trust, required commands, a trusted
+`uv`, the runner's user and group, the digest pin, an existing `verifier.env`, the XFS volume, group
+memberships and sudoers entries of existing users, the subordinate id range, `/dev/net/tun`, the IPv4
+gateway, `/usr/local` and any existing `/usr/local/libexec[/dep]`, GitHub's host keys). It reports every
+problem, says "nothing was changed" and exits 1; `--preflight-only` stops after it. Only then come
+packages (step 1a, the first change), the compatibility check, users and so on. Clean Ubuntu 24.04 has no
+`/usr/local/libexec`: the preflight then requires `/usr/local` itself to be trusted, and step 9 creates
+`libexec` as root:root 0755 and checks it again before installing the trust check's and
+`sandbox-cleanup.sh`'s copies into `dep/`.
+
+**Re-runs and service-owned paths (Phase 2.6.9, A-F2).** A re-run of either installer used to follow
+symlinks a service account (or `amp-runner`, the agent) had planted in its own home: `install -d -o`, `>`
+and `chown` as root changed or wrote the link target, e.g. `/etc/systemd/system` or `/etc/ld.so.preload`
+(reproduced as root in a private mount namespace). Now root never creates, writes or chowns anything
+inside a service home or the agent workspace: `safe-install.sh` runs `install -d` and file writes as that
+user (`setpriv --reuid --regid --init-groups --reset-env` with a fixed PATH; a file is written to a
+`mktemp` file in the same directory and moved over the target with `mv -fT`, which replaces a link instead
+of following it), so a planted link can only reach what the user could already write. The preflight
+lists managed paths that are symlinks (`no_symlink_path`) and stops. dep-sandbox's Podman configuration
+and units are no longer in its home at all (section 5). `install-runner.sh` adds `amp-runner` to
+`amp-workspace` so the workspace repair runs as `amp-runner` too.
+
+**Which failures leave partial state (A-F10).** The preflight changes nothing. The installer also
+requires that it runs from the checkout given as `--dep-checkout` (the scripts, units, templates and the
+seccomp profile it installs as root come from its own location, which was never trust-checked). Checks
+that can still fail after the preflight, leaving the steps before them applied: the Podman compatibility
+check (after step 1a, packages), cgroup delegation and the sandbox user's storage (step 4, after users,
+directories, keys and linger), the graphroot and quota project, image presence (after the pull or build),
+the firewall render and load (step 10) and `systemd-analyze verify` (step 11). Not moved into the preflight in Phase 2.6.9.
 11. **Run sandbox smoke tests**: `check-sandbox.sh` must print `RESULT: PASS`.
 12. **Run network isolation tests**: `check-network.sh --control-plane <CX33_IP>:443 --control-plane
-    <CX33_IP>:22` must print `RESULT: PASS` (exit 0). Exit 3 (INCONCLUSIVE) is not a pass: read the rows.
-    IPv6 rows are conclusive only if the host has IPv6.
+    <CX33_IP>:22` must print `RESULT: PASS` (exit 0). Exit 3 (INCONCLUSIVE or NOT TESTED) is not a pass:
+    read the rows. On a host without an IPv6 default route the IPv6 egress rows are N/A (with evidence).
+    Then the test-database network: `check-testdb-network.sh` must exit 0. Non-loopback listeners other than
+    root's ssh service on TCP 22 are a FAIL unless recorded, one exact socket per line with the systemd unit
+    (cgroup) and user owning it, the Admin who accepted it and the reason (`PROTO ADDRESS:PORT CGROUP USER
+    OWNER REASON`, e.g. `udp 0.0.0.0%eth0:68 /system.slice/systemd-networkd.service systemd-network
+    <admin> <reason>`), in `/etc/dep-verifier/listener-exceptions` (then WARN "ACCEPTED EXCEPTION"). The
+    identity is what the kernel records (the socket's cgroup and uid; every holding process must run in that
+    cgroup), never a process name, which any process can choose (Phase 2.6.5); another unit or user is a
+    FAIL. `check-listeners.sh` prints the cgroup of each listener it FAILs.
 13. **Controlled rollback test, in a disposable environment only** (a throwaway VM with the same image,
     never the real host): `rollback-firewall.sh --yes`, `check-network.sh` must FAIL on the isolation
     rows, `install-firewall.sh --apply --yes`, `check-network.sh` must pass again.
-14. **One documentation-only verification task** with `dep-verifier` started (`systemctl start
+14. **One documentation-only verification task** (or the Photonics validation run,
+    docs/phase-2.6-host-validation.md Stage 6) with `dep-verifier` started (`systemctl start
     dep-verifier`), watched in `journalctl -u dep-verifier`.
 15. **Inspect resource usage** (section 17) and compare with section 13.
 16. **Only then consider enabling the Photonics workflow** (`systemctl start dep-publisher amp-runner`).
 
-`install-verifier.sh` loads the firewall itself (step 9 of the script), after building the sandbox image
+`install-verifier.sh` loads the firewall itself (step 10 of the script), after building the sandbox image
 and pulling `pgvector/pgvector:pg16`: once the firewall is active, dep-sandbox can no longer reach
 registries. It restarts dep-sandbox's Podman API service so a changed `containers.conf` takes effect
 (found in testing: the running service kept the old pasta options). Orb-tested: the full sequence, a
@@ -180,16 +257,29 @@ Configuration installed by `install-verifier.sh` (files in `infrastructure/verif
   overlap). Container UID 10001 becomes host UID 410000.
 - `loginctl enable-linger dep-sandbox`: a user manager (`user@<uid>.service`) runs without a login and
   owns the containers' cgroups.
-- `~/.config/containers/containers.conf`: `runtime = "crun"`, `cgroup_manager = "systemd"`,
+- Since Phase 2.6.9 (A-F2) every file below is root's and lives outside dep-sandbox's home: the installer
+  writes nothing into `/var/lib/dep-sandbox` (rootless Podman refuses to start when `~/.config` is not
+  owned by its user, so that directory must stay dep-sandbox's, and root never writes where another user
+  could plant a link). Earlier installs' copies in `~/.config` are removed as dep-sandbox.
+- `/etc/dep-sandbox/containers.conf` (selected with `CONTAINERS_CONF` in `dep-podman.service`; Podman then
+  reads no other containers.conf and no `containers.conf.d`, checked with 5.4.2): `runtime = "crun"`
+  (path pinned to `/usr/bin/crun`), `helper_binaries_dir` and `conmon_path` without `/usr/local` (A-F4),
+  `cgroup_manager = "systemd"`,
   `network_backend = "netavark"`, `default_rootless_network_cmd = "pasta"` (Ubuntu's default is
   slirp4netns), `pasta_options = ["--map-gw"]` (the container's gateway address is translated to the
   host's 127.0.0.1, the only way to reach the loopback-only proxy that works with both pasta 2024-02-20
   and 2025; section 16), `host_containers_internal_ip = "none"`, `base_hosts_file = "none"`,
   `log_driver = "k8s-file"` with `log_size_max = 8 MiB`.
-- `~/.config/containers/storage.conf`: overlay driver, `graphroot = /srv/dep-sandbox/storage` (quota
-  project 2002). Native overlay in a user namespace (kernel ≥ 5.13); `fuse-overlayfs` is the fallback.
-- `dep-podman.socket` + `dep-podman.service` (user units): `podman system service --time=0` on
-  `/run/dep-sandbox/podman.sock`; `/etc/tmpfiles.d/dep-sandbox.conf` recreates the directory at boot.
+- `/etc/dep-sandbox/storage.conf` (`CONTAINERS_STORAGE_CONF`): overlay driver, `graphroot` and
+  `rootless_storage_path = /srv/dep-sandbox/storage` (quota project 2002). A rootless user's graphroot is
+  taken only from `~/.config/containers/storage.conf`; from any other file containers/storage uses
+  `rootless_storage_path` (found on the orb: without it the store silently moved to `~/.local/share`).
+  Native overlay in a user namespace (kernel ≥ 5.13); `fuse-overlayfs` is the fallback.
+- `dep-podman.socket` + `dep-podman.service` in `/etc/systemd/user/` with `ConditionUser=dep-sandbox`
+  (enabled through `/etc/systemd/user/sockets.target.wants/`): `podman system service --time=0` on
+  `/run/dep-sandbox/podman.sock`, `PATH` without `/usr/local`; `/etc/tmpfiles.d/dep-sandbox.conf`
+  recreates the directory at boot. dep-sandbox's own `~/.config/systemd/user` would take precedence: it
+  holds no such units (reported by `check-podman-runtime.sh`).
 - `/dev/net/tun` must be `0666` (Ubuntu default) for pasta.
 - Ubuntu 24.04 sets `kernel.apparmor_restrict_unprivileged_userns=1` (`/usr/lib/sysctl.d/10-apparmor.conf`);
   the `podman` and `crun` profiles shipped by the `apparmor` package (`flags=(unconfined)`, `userns,`) are
@@ -255,6 +345,143 @@ agent unit keeps no `MemoryDenyWriteExecute` (the Amp CLI runs Node.js, whose JI
 dep-sandbox's own user manager is a standard `user@.service` and keeps setuid `newuidmap`, which is what
 rootless Podman requires.
 
+**Container lifetime when the verifier stops (Phase 2.6.9, B-F1).** Containers run under conmon in
+dep-sandbox's user manager, outside the verifier's cgroup, so stopping the verifier never stopped them:
+a check that ignores SIGTERM (`trap "" TERM`) kept running, with its network, after an operator stop, a
+stop of `dep-egress.socket` (BindsTo) or of `dep-sandbox-firewall.service` (Requires), and after the
+documented firewall rollback it ran unfiltered. The Phase 2.6.7 claim (N4) that BindsTo bounded an
+interrupted verification was true for the verifier and false for its containers. Now:
+
+1. Every Podman container gets `--timeout ceil(timeout_s) + 60` (the DB service: its `max_seconds`), so
+   conmon kills an honest-but-hung container without the verifier. This is a **cooperative** timeout: it
+   is enforced by dep-sandbox's own Podman server, which a compromised dep-sandbox controls and can
+   ignore, so it is not a boundary against a compromised runtime (Phase 2.6.11, B10-F2). The independent
+   bound is the host-controlled cgroup kill below; if that cannot empty the subtree, the firewall stays.
+2. **Who the sandbox is** (Phase 2.6.13, A12-F1, A12-F3). The firewall, the cleanup and the gates use one
+   root-owned record, `/etc/dep-firewall/sandbox-identity` (`sandbox-identity.sh`), written by
+   `install-firewall.sh`: dep-sandbox's uid, gid, **every subordinate uid range** from `/etc/subuid` and
+   (2.6.15, A14-F5) every subordinate gid range from `/etc/subgid`.
+   Subordinate uids are part of the sandbox: dep-sandbox can become any of them through the setuid
+   `newuidmap` without leaving the host network namespace, so until 2.6.12 such a process passed
+   `meta skuid != <dep-sandbox> accept` unfiltered (A12-F1, P1). Discovery refuses an NSS `subid:` source
+   other than files, malformed or overlapping ranges, a range containing any `/etc/passwd` uid, a shared
+   uid, NSS disagreeing with `/etc/passwd`, a range owned by another NSS name of the same uid, and files that
+   are not root's; `/etc/subgid` gets the same refusals against `/etc/group` and dep-sandbox's primary gid
+   (2.6.15). At teardown NSS is never the source of truth: the account is judged against the record (OK,
+   STALE, MISSING, MISMATCH, UNKNOWN) and anything but OK keeps the firewall (exit 3) **and keeps both gates
+   closed** (2.6.15, B14-F1: until then the gates logged a non-OK state and passed). STALE (2.6.15) is the
+   same account and uid with other valid ranges in `/etc/subuid`/`/etc/subgid` than recorded: a new range is
+   not in the table yet, so its sockets would be unfiltered; the teardown kills the recorded **and** the new
+   ranges, and `install-firewall.sh --apply` (which records the new ranges and kills) is the only way back.
+   **Retired ranges** (2.6.17, C16-1/A16-F6). Until 2.6.15 a reinstall wrote the new identity and killed by
+   it alone: a process of a range removed from `/etc/subuid` survived with unfiltered egress, and a setuid
+   file the sandbox had made while it owned the range let it become that uid again at any time. Now every
+   uid and range the previous identity had and the new one lacks (old primary uid, removed or renumbered
+   subordinate ranges, earlier retired ranges) is recorded as `retired_uids=`/`retired_gids=` in the new
+   identity: still in the table's uid set, still killed by every cleanup and teardown, still refused to any
+   other account (a retired range that is someone's uid or subuid line is MISMATCH; retired gids are checked
+   only against other owners' `/etc/subgid` lines, 2.6.19). The uid set of the new identity contains every
+   uid of the old one (as current or retired), so writing it never forgets a uid that still has to be killed;
+   the pending marker keeps both gates closed until the kill by the union is verified. A range leaves only
+   with `install-firewall.sh --apply --retire-old-ranges`: under the lock it kills and verifies the whole
+   recorded set, then searches every mounted filesystem (2.6.19, C18-4: `nosuid` ones too, and directories
+   hidden under other mounts) for a setuid/setgid file owned by a range or gid being retired (the old primary
+   gid included, C18-5), refuses if it finds one, cannot search or the kill failed (nothing retired; the marker stays
+   until the next good run), and only then writes the identity without it. The file search is an addition
+   to the kill, not a substitute.
+   With MISSING (account deleted) or UNKNOWN (NSS down) the recorded uids are still killed; with MISMATCH
+   (uid reassigned) or no valid record nothing is.
+3. **The boundary is a cgroup: `user-<uid>.slice`** (2.6.19, C18-1; until 2.6.17 the uid set, A12-F2).
+   2.6.17 counted on uid-based steps, and a process outside `user@<uid>.service` that changed its pid on
+   every fork and switched between two sandbox uids through setuid files it made outran every per-uid pass:
+   cleanups exited 0 with it alive and rollback deleted the table (2.6.18, A18-F1). No sequence of per-uid
+   passes can be atomic across uids (`commit_creds` does not take the task-list lock). Now:
+   - **containment**: the cgroup v2 subtree `user-<uid>.slice` holds `user@<uid>.service` with its delegated
+     subtree and every logind session of the account; `install-verifier.sh` and `check-network.sh` put the
+     commands they run as dep-sandbox there too (`systemd-run --scope --slice=user-<uid>.slice`). Cgroup
+     membership is inherited on fork, exec, setuid and unshare, and a process can move only with write access
+     to `cgroup.procs` of the common ancestor of source and target (root's), so nothing started inside can get
+     out (tested: not as the primary uid, not as a subordinate uid, not as root of its own user namespace, not
+     from a new cgroup namespace, not even into a cgroup it may write). `cgroup.kill` of the slice is the kill:
+     fork-race-free, independent of uids and pids, frozen tasks included;
+   - **verification** (`sandbox-cleanup.sh`, the verifier's `ExecStopPost=+`, `--remove-firewall`): the slice
+     reports `populated 0` (or does not exist), a root `/proc` snapshot finds no live sandbox process anywhere
+     (any of the four uids in the set, or a user namespace a sandbox uid owns; judged by every thread), and
+     the run recorded no doubt. Doubts: a failed `cgroup.kill` write, an entry the sweep could not judge, a
+     **containment violation** (a sandbox process found outside the slice: it is killed, but the run cannot
+     prove nothing else is out there), an incomplete per-uid kill, a failed conntrack step, and a **setuid
+     path** (below). Any doubt is exit 3: the marker and the table stay. A later run that finds nothing may
+     succeed;
+   - **no setuid path** (host requirement, `check-host.sh` row `sandbox-setuid`, critical): no teardown
+     succeeds while `sbid_setuid_scan exposure` finds, on any filesystem some mount exposes without
+     `nosuid`, an inode owned by a sandbox uid, a setgid file or group-writable directory of a sandbox gid, or
+     a directory dep-sandbox can reach and write (each mount root bound non-recursively into a private mount
+     namespace, so directories hidden under other mounts are searched; a mount covered by another on the same
+     mountpoint, or any read error, refuses). Without that primitive a sandbox process can neither switch
+     uids in the initial user namespace nor be started outside the slice by another user, so a process
+     outside the slice (only root can create one) keeps a fixed uid;
+   - kill order: conntrack step, `cgroup.kill` of the slice, root sweep (kills, and records violations), one
+     per-uid `kill(-1)` pass (a forked root child, own session, stdio on `/dev/null`, `setresuid(u, u, 0)` +
+     `kill(-1, SIGKILL)` per uid: reaches a fixed-uid process outside the slice that changes its pid on every
+     fork), the sweep again, the conntrack step again. The 2.6.17 second per-uid pass is gone: it never gave a
+     guarantee against uid hopping, and a fixed-uid process dies in the first. The per-uid pass is bounded by
+     10 s + uids × (processes + 64) × 0.5 µs (it walks every process once per uid; measured about 0.12 µs per
+     pair on 6.1) and must fit in what is left of the teardown's 270 s budget, or it does not start (exit 3).
+   **Kill pending** (2.6.15, A14-F1; 2.6.17, C16-6/C16-7). `/run/dep-sandbox-kill-pending` (root, tmpfs) is
+   created before any step that could block: at the start of every cleanup **before it waits for the
+   lifecycle lock** (until 2.6.15 it came after the wait, so a cleanup killed by the verifier's 90 s stop
+   timeout during a 120 s lock wait left no marker; the verifier's `TimeoutStopSec` is now 300 s, like the
+   firewall unit's), before a firewall removal kills, and by `install-firewall.sh` before its lock wait, on
+   every apply. Only a verified kill with identity OK removes it, and only if the marker's mtime is still
+   the one that cleanup wrote after taking the lock: a marker another run wrote meanwhile stays. Both gates refuse while it exists, `check-host.sh` row `kill-pending` FAILs, and the install's
+   "already installed; nothing to do" shortcut is never taken while it or the maintenance marker exists. So an
+   install interrupted during its kill (the A14-F1 case: the operator killed a hung run, the rerun said
+   "nothing to do") cannot be mistaken for a finished one.
+4. **Serialization and no resurrection** (A12-F4, B12-F1, B12-F2). Every lifecycle action holds
+   `/run/dep-sandbox-lifecycle.lock` (root 0600, flock; the gates shared, teardown exclusive, bounded waits
+   that fail closed). dep-sandbox's user manager can start only through the drop-in
+   `/etc/systemd/system/user@<uid>.service.d/50-dep-sandbox-gate.conf` (`ExecStartPre=+... --gate-manager`;
+   `check-host.sh` requires the effective `ExecStartPreEx` to be exactly that, privileged, without `-`,
+   2.6.15 B14-F4; the manager gate takes the lock without waiting, so a start during a teardown fails at
+   once instead of populating the subtree with a waiting gate, B14-F5),
+   whoever asks for it (linger, logind, PAM, `systemctl --user -M dep-sandbox@`, the verifier), and the gate
+   passes only while the identity is OK, no kill is pending, and the live table is identical to the
+   installed rules with the recorded uid set, or with the explicit maintenance marker (below) and no table.
+   A maintenance marker left behind while the table is loaded (an interrupted `install-firewall.sh --apply`)
+   also closes both gates. The verifier has its own `ExecStartPre=+... --gate` before it
+   starts the manager (A12-F5). `--remove-firewall` (firewall unit `ExecStop`, `rollback-firewall.sh`)
+   accepts the verifier only `inactive`/`failed`/not-found (activating and deactivating are refused), stops
+   the manager, kills, verifies and only then deletes the table; a start waiting on the lock then finds the
+   table gone and fails. `cgroup.kill` also stops the Podman API and the user manager; the next verifier
+   start brings them back through the gate.
+5. Shutdown order: the verifier is ordered after `dep-egress.socket` and the firewall, so systemd stops it,
+   and runs its cleanup, before either goes away.
+
+Tested hermetically (`tests/verifier/test_sandbox_lifecycle.py`, Phase 2.6.13, extended in 2.6.15 and
+2.6.17): the
+real scripts and real nft run in user, mount, network, pid and cgroup namespaces with a delegated throwaway
+cgroup and a pivot_root fixture; systemd is a stub that models the gates (with systemd's `+`/`-` prefix and
+drop-in reset semantics, run inside `user@<uid>.service/.control`), the verifier states and `-M`. Covered:
+subuid egress (with the 2.6.12 template as a control that leaks), forking and cgroup-hopping processes, a
+respawner, processes outside the subtree and with subordinate uids, every identity failure (subgid included),
+every verifier state, lock serialization and a crashed lock holder, diagnostics after rollback, maintenance;
+since 2.6.17 pid-changing processes (primary and subordinate uid, with and without SIGSTOP of every process
+of their uid) under repeated cleanups and rollbacks, a removed and a renumbered range with a setuid
+re-entry file, an identity transition killed in its lock wait, after loading and at the unit start, a
+cleanup killed in its lock wait, an installed but never loaded rules file, orphaned TCP data, a resolver
+change with old UDP/TCP flows and port reuse, the uid set against the identity, and the new `check-host.sh`
+rows; and since 2.6.15 hostile processes (a SIGSTOP-er of the kill, a zombie leader, an unreadable `/proc`
+entry, a namespace the sandbox owns mapping an uid outside every range), an install interrupted during
+maintenance with a live connection under conntrack, a failed kill during install, stale markers, UDP flow
+reuse, STALE identities, the `check-host.sh` door and gate rows, and host IPv6 neighbour discovery. Each
+harness run uses its own uniquely named cgroups and removes them; two runs may share an orb. Real systemd
+behaviour of the gate (it blocks every start path; a teardown stop against a waiting start does not
+deadlock) was observed by the 2.6.14 reviewer on systemd 257 only. Orb-tested
+earlier (Podman 5.4.2, systemd 257): `--timeout`, operator stop, SIGKILL of the verifier, socket stop.
+`systemctl kill dep-verifier` (default `--kill-whom=all`) also kills the `ExecStopPost` process; the
+firewall then stays. Not tested on systemd 255, Podman 4.9.3 or nftables 1.0.9 with the named interval set
+(host checks, docs/phase-2.6-host-validation.md).
+
 ## 7. Firewall (nftables) and the egress proxy's exposure
 
 Files: `infrastructure/security/nftables/dep-sandbox.nft.in` (template), `install-firewall.sh`,
@@ -266,17 +493,89 @@ rule has a counter and a comment that `check-network.sh` reads):
 ```
 output:
   oifname "lo" tcp dport 3128 ct state new meta skuid != <dep-sandbox> drop   "egress proxy: other local users"
-  meta skuid != <dep-sandbox uid> accept               # everyone else: untouched (SSH, services, admin)
-  ct state established,related accept
-  oifname "lo" tcp dport 3128 accept                   "egress proxy"
-  oifname "lo" drop                                    "host loopback"  (every other host service)
-  ip daddr @dns4 udp/tcp dport 53 accept               "dns4"  (configured resolvers only)
-  ip6 daddr @dns6 udp/tcp dport 53 accept              "dns6"
-  drop                                                 "everything else" (internet, LAN, metadata, Control Plane)
+  oifname "lo" tcp dport 18999 ct state new meta skuid != { 0, <dep-verifier> } drop   "validation api: other local users" (2.6.9)
+  meta skuid != @sandbox_uids accept                   # everyone else: untouched (SSH, services, admin)
+  meta skuid @sandbox_uids ct mark |= 0x04000000      # touched (2.6.17)
+  meta skuid @sandbox_uids ct direction reply drop     "inbound to sandbox sockets" (2.6.9)
+  meta skuid @sandbox_uids ct state established ct mark & 0x02f00000 == ADMIT accept   (2.6.15; generation and no RELATED 2.6.17)
+  meta skuid @sandbox_uids ct state established,related drop   "sandbox flow not admitted by this table" (2.6.15)
+  oifname "lo" meta nfproto ipv4 ip daddr 127.0.0.1 tcp dport 3128 ct mark := ADMIT accept   "egress proxy"  (IPv4 only, 2.6.7)
+  oifname "lo" meta skuid @sandbox_uids drop           "host loopback"  (every other host service)
+  meta skuid <dep-sandbox uid> ip daddr @dns4 udp/tcp dport 53 ct mark := ADMIT accept    "dns4"  (resolvers; primary uid only, 2.6.13)
+  meta skuid <dep-sandbox uid> ip6 daddr @dns6 udp/tcp dport 53 ct mark := ADMIT accept   "dns6"
+  meta skuid @sandbox_uids drop                        "everything else" (internet, LAN, metadata, Control Plane)
+  ct mark & 0x04000000 ct mark & 0x02f00000 != ADMIT drop   "socketless packet of an unadmitted sandbox flow" (2.6.17)
 input:
   iifname != "lo" tcp dport 3128 drop                  "egress proxy from outside"
-  ct state new meta skuid <dep-sandbox uid> drop       "inbound to sandbox sockets"
+set sandbox_uids { typeof meta skuid; flags interval; elements = { <uid>, <subuid ranges>, <retired ranges> } }   (2.6.13; retired 2.6.17)
+ADMIT = 0x02000000 | generation << 20; ct mark := ADMIT keeps every other bit (and 0xfd0fffff or ADMIT)
 ```
+
+The proxy and DNS rules name only the primary uid: a subordinate uid opens no new flow anywhere.
+
+**Established flows only if this table admitted them (Phase 2.6.15, A14-F1, A14-F3).** Conntrack keys on
+addresses and ports, not sockets. Until 2.6.14 a sandbox socket's packet was accepted on any flow conntrack
+already knew: a connection opened during maintenance (no table) survived the reload whenever another table
+kept conntrack running (Docker, ufw), and a sandbox socket could reuse another local user's answered UDP
+flow by binding its local port. Now the proxy and DNS accepts set bit `0x02000000` of the flow's conntrack
+mark, and established sandbox traffic is accepted only with that bit; the rest is dropped and
+counted. Residual, accepted: a subordinate uid can reuse the primary uid's admitted DNS or proxy flow, which
+reaches nothing the sandbox may not reach anyway. Root components must not use bits `0x06f00000`
+(`check-host.sh` row `ct-mark-bits` warns when another table sets ct marks).
+
+**No RELATED (Phase 2.6.17, C16-4/A16-F1).** 2.6.15 accepted `established,related` with the admitted bit.
+The kernel copies a master flow's mark to its related (expected) flows, so a conntrack helper that another
+root component attached to the proxy or DNS flow (FTP, SIP, ...) would have admitted a connection to any
+port the helper announced, e.g. 127.0.0.1:any through an FTP `PORT` the sandbox sends. No sandbox socket has
+legitimate related traffic at the output hook (ICMP errors about sandbox flows are generated by the kernel,
+not sent from a sandbox socket), so only `ct state established` is accepted; related is dropped and counted.
+Not testable on the orb (its kernel has no helpers and rejects `ct expectation`); the rule text is checked
+(`check-host.sh` FAILs any sandbox rule accepting related) and proxy and DNS still work. Row
+`conntrack-helpers` warns when helpers or expectations are configured.
+
+**Admission revocation (Phase 2.6.19, C18-2; 2.6.17 generation, C16-5/A16-F3).** Replacing the table does not
+touch conntrack. 2.6.17 made a 4-bit generation (`/etc/dep-firewall/admit-generation`, mod 16) part of the
+admission mark; but the sandbox keeps an entry alive with its own (dropped) packets, and after 16 applies an
+old admitted UDP entry to a removed resolver was admitted again (2.6.18, A18-F2). Now the teardown's conntrack
+step (`sandbox-cleanup.sh` `FLOWS`: ctnetlink and sock_diag from Python, `conntrack-tools` not needed) runs
+before and after every kill, and so on every apply right after `nft -f`: every entry with the admitted bit
+loses it and its generation and gets the touched bit, so an old admission can never come back; after the kill
+it dumps the table again and fails closed (exit 3) if any admitted entry remains or a netlink call failed.
+The generation stays, as defence in depth only. The proxy accept also requires `meta skuid <uid>` (A18-F12),
+so a socketless packet is never stamped admitted.
+
+**Orphaned sandbox data (Phase 2.6.17, C16-3/A16-F2).** "Sandbox packets always carry a socket" (2.6.15)
+was false: data a sandbox socket queued leaves without a socket once the socket is orphaned (close or
+process death: queued data, retransmissions, FIN), and such packets match no skuid rule. 2.6.15 let them out
+(reproduced: 200/200 lines written after the table was back reached the peer once the process was killed).
+Now every flow a sandbox socket sends on is *touched* (`0x04000000`), and the last rule drops a socketless
+packet of a touched flow that is not admitted in this generation. Untouched flows (other users, NDP, MLD,
+root) are never affected; admitted flows (proxy, DNS) end normally. Proposal B (destroying sockets and flows
+at cleanup) was not chosen: it needs `ss -K`/conntrack deletion for every uid, covers only flows alive at
+cleanup time, and the mark rule already covers FIN, RST, retransmissions and TIME_WAIT of a touched flow,
+IPv4 and IPv6. Residual: a flow opened while the table was absent whose socket is orphaned before it sends
+any packet under the table was not touched, and data it queued left after the kill (2.6.18, A18-F6, reproduced
+with a closed peer window). Since 2.6.19 the conntrack step also lists every TCP/UDP socket of a sandbox uid in
+the host's network namespace (orphans included) and marks its flows touched before the kill; after the kill a
+sandbox socket without a touched conntrack entry is destroyed (`SOCK_DESTROY`), and if that fails the run fails
+closed. Residual: a sandbox socket whose conntrack entry expired while it was idle (UDP 120 s, established TCP
+5 days) gets a new, untouched entry from its first orphaned packet only if it could not be destroyed.
+
+**Host IPv6 neighbour discovery (Phase 2.6.15, B14-F6).** Until 2.6.14 the two final drops had no uid
+qualifier, so socketless packets (the kernel's NS/NA, MLD) fell into `"host loopback"`/`"everything else"`
+and the host's own IPv6 broke for every user while the table was loaded. Both drops now carry
+`meta skuid @sandbox_uids`; socketless packets of sandbox flows are handled by the touched bit (2.6.17,
+above), not by these drops.
+Tested with the real template on a real kernel in a network namespace, with the old rules as a control.
+
+**Inbound to sandbox sockets (Phase 2.6.9, B-F4).** Until 2.6.8 this was an input-chain rule
+`ct state new meta skuid <dep-sandbox> drop`. At the input hook an arriving packet has no local socket yet,
+so it never matched (reviewer B, and the control in `test_sandbox_sockets_never_accept_inbound_...`). The
+replacement sits in the output chain: a dep-sandbox socket's reply to a connection someone else opened
+(conntrack direction `reply`, which includes a listener's SYN-ACK) is dropped and counted. `skuid` is part
+of the rule on purpose: socketless packets (the kernel's RST for a closed port, time-wait ACKs) pass the
+`skuid !=` accept without matching and must not be dropped for every user (found while testing; the
+namespace test checks that another user still gets `ConnectionRefused` from a closed port).
 
 **Egress proxy exposure (fixed in Phase 2.5).** Phase 2.4 bound the proxy to `0.0.0.0:3128`, and its
 table filtered only sandbox-originated traffic: any client that could reach the host's public address,
@@ -285,9 +584,18 @@ independent layers:
 
 1. **Bind address**: `DEP_EGRESS_LISTEN_HOST=127.0.0.1`. The proxy refuses to start with any non-loopback
    address (`EgressSettings`, unit-tested with `0.0.0.0`, `::`, `169.254.1.2`, a public IP and `localhost`)
-   and answers 403 to any peer that is not on loopback. The unit allows binding only port 3128
-   (`SocketBindAllow=tcp:3128`). `IPAddressDeny=` was rejected: it cannot be limited to inbound traffic and
-   would cut the proxy's own outbound connections.
+   and answers 403 to any peer that is not on loopback. Since Phase 2.6.5 the proxy is socket-activated:
+   `dep-egress.socket` makes systemd (PID 1) create and hold `127.0.0.1:3128` for as long as the socket unit
+   is active, also while the proxy restarts or is down, so no other local user can bind the port and pose
+   as the proxy (the port was free during `RestartSec=5` before). The proxy accepts only that socket
+   (`dep_api/sd_listen.py`: exactly one listening TCP socket on the configured loopback address and port,
+   for its own PID) and may bind no port at all (`SocketBindDeny=any`, no `SocketBindAllow`).
+   `check-host.sh` requires the listener on 3128 to be in the cgroup `/system.slice/dep-egress.socket`,
+   held by PID 1 and otherwise only by the proxy's MainPID (`listener-owner.sh`); `check-egress-unit.sh`
+   compares both units with their templates and reads every SocketBind rule (systemd prints one line per
+   rule). `IPAddressDeny=` was rejected: it cannot be limited to inbound traffic and would cut the proxy's
+   own outbound connections. Residual: `listen()` on an unbound socket auto-binds an ephemeral port without
+   the cgroup bind hook; `check-listeners.sh` detects such a listener at the next check.
 2. **Host firewall**: input drops TCP 3128 on every interface except `lo` (IPv4 and IPv6), so even a
    proxy misconfigured to `0.0.0.0` is unreachable from outside, from a Docker bridge or a VPN; output
    lets only dep-sandbox open `127.0.0.1:3128`, so neither root nor the agent, verifier, publisher or
@@ -300,6 +608,38 @@ over `lo`. The verifier's `DEP_VERIFIER_EGRESS_PROXY` is therefore `http://<defa
 (written by `install-verifier.sh`; `check-host.sh` fails if it no longer matches the gateway). The
 gateway mapping makes every loopback port reachable by pasta, and on Podman ≥ 5.3 `169.254.1.2` reaches
 the host too; the `host loopback` rule closes all of them except 3128 (tested with a listener fixture).
+
+**IPv4-only egress (Phase 2.6.7, decision).** The proxy stays IPv4-only: its only socket is
+`127.0.0.1:3128`, held by systemd. Until 2.6.6 the accept rule matched `tcp dport 3128` on `lo` in the
+`inet` table, so it also accepted IPv6 to `[::1]:3128`. Nobody holds that address, so any local user (for
+example amp-runner) could bind it, and pasta maps the container's IPv6 gateway to the host's `::1` just as
+it maps the IPv4 gateway to 127.0.0.1. Sandbox traffic to the IPv6 gateway on 3128 therefore reached
+whatever listened on `[::1]:3128`, an unfiltered relay (Phase 2.6.6 review, B-N1; reproduced in a
+namespace). Now the accept rule matches only `meta nfproto ipv4 ip daddr 127.0.0.1`, so IPv6 loopback
+traffic falls to `host loopback` and is dropped and counted. A second, systemd-held `[::1]:3128` socket was
+rejected: it adds a second passed file descriptor, a second address to own and check, and buys nothing,
+because the verifier's proxy URL is the IPv4 gateway (D3 keeps IPv6 optional for the host). Checks:
+`check-host.sh` requires this exact accept rule and only one accept rule for the port, and accepts only
+`127.0.0.1` as the proxy's listen address; `listener-owner.sh` FAILs unless exactly one socket listens on
+the port at all (any address) and it is `127.0.0.1:3128`; `check-network.sh` requires the listen
+addresses to be exactly `127.0.0.1:3128` and starts a `[::1]:3128` fixture that dep-sandbox must not reach
+(the `host loopback` counter must rise; N/A only when `lo` has no IPv6, NOT TESTED if the fixture cannot
+start). Test: the real template in a network namespace, as the sandbox uid: `127.0.0.1:3128` answers, a
+`[::1]:3128` impostor gets nothing (`host loopback` counted), private and metadata addresses stay dropped;
+with the 2.6.6 rule the same impostor answers.
+
+**IPv6-only listeners are reported, not refused (Phase 2.6.9, B-F3).** The 2.6.7 rule "exactly one
+listener on the port, any address" turned an unprivileged `[::1]:3128` (or `[::1]:18999`) bind into a way
+to stop the verifier: any local user, the agent included, could keep it from starting. Now
+`listener-owner.sh` requires exactly one listener that can take IPv4 traffic (`127.0.0.1`, `0.0.0.0`,
+other IPv4 addresses, dual-stack `*`, IPv4-mapped `[::ffff:…]`), and it must be systemd's
+`127.0.0.1:PORT`; IPv6-only listeners (`[::1]`, `[::]`) are returned and reported as WARN
+(`proxy-bind-ipv6` in check-host, `unit-validation-ipv6` in check-verifier-unit, `port-ipv6` in the
+validation run, a WARN row in check-network). IPv6 is not ignored: the sandbox cannot reach such a
+listener because the table accepts the port only for IPv4 127.0.0.1 and drops IPv6 on `lo` as `host
+loopback` (check-host requires both rules; check-network still starts its own `[::1]:3128` impostor and
+requires the drop counter to rise), and the input chain drops the port from outside for both families.
+A systemd-held `[::1]` socket was not chosen, for the reasons above.
 
 Evidence (`check-network.sh`, counters must rise for a PASS):
 
@@ -331,8 +671,10 @@ changes nothing. Because the rules match only dep-sandbox's sockets and port 312
 session cannot be cut. Ubuntu-container-tested with nftables 1.0.9: `nft -c` accepts the template, the
 table loads next to an unrelated admin table, which stays.
 
-Rollback: `rollback-firewall.sh` (refuses while `dep-verifier` runs unless `--force`), which removes the
-table and the boot unit and keeps backups. Orb-tested: dry run leaves no table; apply; second apply
+Rollback: `rollback-firewall.sh` refuses while `dep-verifier` is anything but inactive/failed unless
+`--force` (which stops it), takes the lifecycle lock, removes the boot unit and then runs
+`sandbox-cleanup.sh --remove-firewall`, which refuses (table stays) unless every sandbox-uid process is gone;
+it removes the table and the boot unit and keeps backups. Orb-tested: dry run leaves no table; apply; second apply
 "nothing to do"; Docker's iptables-nft tables untouched; rollback; boot unit restart reloads the table.
 
 **Not relying on container flags.** With the table removed, the same probes reached host services, the
@@ -511,6 +853,51 @@ host: section 17. The orb driver used for the container peaks samples the same c
 Exit codes: `check-host.sh` 0 / 1 (FAIL) / 3 (critical control NOT TESTED); `check-network.sh` 0 / 1
 (FAIL) / 3 (INCONCLUSIVE rows). Neither 3 is a pass.
 
+**Sub-checks (Phase 2.6.7, A5).** `check-host.sh` runs `check-apparmor.sh`, `check-listeners.sh`,
+`check-verifier-unit.sh` and `check-egress-unit.sh` through `subcheck`, which judges each one's rows and
+exit status together. Exit 0 counts only with no FAIL row and every required id present; exit 1 only with
+at least one FAIL row; exit 3 only with at least one NOT TESTED row; any other status (a missing script,
+a signal, the 120 s timeout) is refused. Every row must be `STATUS|id|message` with a known status and an
+expected id, at least one row must exist, and an id may appear once unless it is a per-item id (one per
+listener, for example). Anything else adds a critical `subcheck-NAME` FAIL, so a script that prints PASS
+rows and then crashes (exit 1 from `set -u`, for example) can no longer pass. The sub-checks print one
+line per row even when a value in a message spans lines.
+
+**Podman's own answers (Phase 2.6.9, A-F1, replaces 2.6.7 N10).** Reviewer A showed that the 2.6.7
+"corroboration" did not work: a Python process that was not Podman made all six critical Podman rows PASS
+through the real `podman --remote` client, because root's "own evidence" was satisfied by any dep-sandbox
+process or came from files dep-sandbox owned, and a `containers.conf.d` drop-in redirected a real Podman's
+OCI runtime without root noticing. Decision (option b): dep-sandbox, its processes, environment, user
+manager, rootless Podman API and anything it controls are untrusted and are not trust anchors. Rows of
+`check-podman-runtime.sh` (run by `check-host.sh` through `subcheck`) fall in three classes:
+- host-derived, critical PASS/FAIL: `/etc/dep-sandbox/{containers,storage}.conf` and the API units in
+  `/etc/systemd/user` are root's, byte-identical to the checkout's templates, without drop-ins
+  (`podman-config-*`); `/srv/dep-sandbox/storage` is dep-sandbox's mode-700 directory
+  (`podman-storage-dir`); the unit's MainPID runs as dep-sandbox's uid (`podman-server-uid`, which says
+  nothing about whether it is Podman);
+- reported by dep-sandbox (untrusted), INFO when as expected and a critical FAIL otherwise, never PASS:
+  `podman info` (rootless, cgroups, seccomp, storage, OCI runtime and path, network backend and helper
+  path, rootless network), the server's executable (`/proc/PID/exe`), environment (`CONTAINERS_CONF` and
+  `CONTAINERS_STORAGE_CONF` naming root's files, no other override), the unit the user manager loaded, and
+  dep-sandbox's own unit files;
+- not established: `podman-runtime-integrity` is NOT TESTED (not critical, so it does not block the gate):
+  that containers really run rootless under crun with seccomp and netavark cannot be shown from the host
+  once dep-sandbox is compromised. That is the residual risk of a container escape (docs/security.md).
+The verifier still passes its own seccomp profile, `--security-opt`s and limits on every `podman run`, and
+the dep_sandbox table (root's, kernel-enforced, by uid) limits what any dep-sandbox process can reach,
+whatever runs the containers.
+
+**pyvenv.cfg (Phase 2.6.7, A3).** The trust check reads the checkout venv's `pyvenv.cfg` more strictly
+than CPython does: any byte other than tab and printable ASCII (vertical tab, a lone carriage return,
+CRLF, non-ASCII) refuses the file, and every line must be empty or `key = value` with a key starting with
+a letter or underscore. CPython's `site.py` and `getpath` split lines and trim whitespace differently
+(universal newlines, `str.strip()`, first or last match wins depending on the key), so two such files
+could be read differently by the checker and by Python; refusing them removes the ambiguity. Keys are
+compared case-insensitively, each may appear once, exactly one absolute `home` and
+`include-system-site-packages = false` are required. A real CPython 3.13 run confirms that the lone-CR
+PoC turns on system site-packages, which is why it is refused. A `find` that fails inside the checkout
+(an unreadable directory, an I/O error) makes the checkout UNTRUSTED (A7).
+
 Acceptance criteria before the first real task: `check-podman-compat.sh` and `check-host.sh` exit 0,
 `check-sandbox.sh` and `check-network.sh` print `RESULT: PASS` on the target host with
 `--control-plane` set to CX33's address; `check-network.sh` run once with the firewall rolled back in a
@@ -520,12 +907,34 @@ measurements (section 17) fit section 13.
 ## 15. Updating images, rollback, monitoring, troubleshooting
 
 **Updating images**: dep-sandbox cannot reach registries while the firewall is active. Stop the verifier,
-`rollback-firewall.sh`, rebuild (`podman build` as dep-sandbox, see install-verifier.sh step 4),
-`install-firewall.sh --apply`, run the three checks, start the verifier.
+`rollback-firewall.sh --maintenance` (plain `rollback-firewall.sh`, and stopping the firewall unit, leave
+dep-sandbox's manager unable to start and remove an older maintenance marker, 2.6.19 C18-3), rebuild (`podman build` as dep-sandbox with `CONTAINERS_CONF=/etc/dep-sandbox/containers.conf`
+and `CONTAINERS_STORAGE_CONF=/etc/dep-sandbox/storage.conf`, as `as_sandbox` in install-verifier.sh step 4
+does; without them the image lands in `~/.local/share`),
+`install-firewall.sh --apply` (loads the table, then kills everything that ran in maintenance and clears both
+markers; if it is interrupted, `/run/dep-sandbox-kill-pending` keeps the gates closed until a rerun), run the three
+checks, start the verifier.
 
-**Rollback of the whole phase**: stop `dep-verifier dep-publisher dep-egress`; `rollback-firewall.sh`;
-`systemctl --user -M dep-sandbox@ disable --now dep-podman.socket`; `loginctl disable-linger
-dep-sandbox`; leave the filesystem and users in place (no data loss) or remove them deliberately.
+**Test database image (pinned by digest)**: the single source is `infrastructure/verifier/db-image.ref`,
+`docker.io/pgvector/pgvector@sha256:<index digest>` (the multi-arch index of the `pg16` tag), never the
+mutable tag. `install-verifier.sh` writes it to `DEP_VERIFIER_DB_IMAGE` and refuses an existing
+`verifier.env` with any other value; at runtime the verifier refuses a value without a digest
+(`VerifierSettings.db_image`) and `check-host.sh` (row `db-image`, so before every verifier start) FAILs
+a `verifier.env` that differs from the checkout's pin; `check-testdb-network.sh` FAILs an unpinned image. To update it: read the current index
+digest of the tag (`skopeo inspect --raw docker://docker.io/pgvector/pgvector:pg16 | sha256sum`, or the
+`Docker-Content-Digest` header of the registry's manifest response), review the upstream release notes
+and the image's PostgreSQL and pgvector versions, change `infrastructure/verifier/db-image.ref` and
+`infrastructure/verifier/examples/verifier.env.example` in one reviewed commit, update the checkout and
+`/etc/dep-verifier/verifier.env` together (the gate FAILs while they differ), pull it as dep-sandbox in maintenance mode (`rollback-firewall.sh --maintenance`, which leaves the marker `/run/dep-sandbox-maintenance` so only the manager gate lets the user manager start without the table; the verifier gate never does; `install-firewall.sh --apply` clears it), then run
+`check-testdb-network.sh` and a Photonics validation before starting the verifier. Current pin
+(2026-11-17): `sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f`.
+
+**Rollback of the whole phase** (order matters, B-F1): stop `dep-verifier dep-publisher` (the verifier's
+`ExecStopPost` kills its containers); `sudo /usr/local/libexec/dep/sandbox-cleanup.sh` must exit 0;
+remove `/etc/systemd/user/sockets.target.wants/dep-podman.socket` (the units are global user units, enabled by
+that link; do not use `systemctl --user -M dep-sandbox@` here: it starts the manager, B12-F1); `rollback-firewall.sh`
+(refuses unless no sandbox-uid process is left; afterwards the manager gate keeps dep-sandbox's manager down); stop `dep-egress.socket dep-egress`; `loginctl
+disable-linger dep-sandbox`; leave the filesystem and users in place (no data loss) or remove them deliberately.
 
 **Monitoring**: `journalctl -u dep-verifier -u dep-publisher -u dep-egress` (JSON; egress lines show every
 allowed and refused host), `nft list table inet dep_sandbox` (drop counters rising outside network checks
@@ -574,13 +983,13 @@ of evidence are kept apart:
 | slirp4netns | present with Podman 4.x | binary | Ubuntu container: Podman 4.9 needs it for the rootless netns behind internal networks ("could not find slirp4netns") | yes (4.x) | compat check FAIL |
 | catatonit | present | helper binary | Ubuntu container: without it every `--init` container fails | yes | compat check FAIL |
 | nftables | ≥ 1.0.6; inet family, `meta skuid`, `ct state`, inline counters | `nft --version` | Ubuntu container (1.0.9): `nft -c` accepts the template, table loads atomically next to an unrelated table (kept), rules behave as on the orb in `check-network.sh` | yes | install-firewall refuses an invalid ruleset |
-| systemd | ≥ 249 (`SocketBindAllow`), user manager with delegation (≥ 244) | `systemctl --version`, cgroup.controllers of user@ | orb only (257); Ubuntu ships 255 (package inspection) | yes | check-host FAIL |
+| systemd | ≥ 249 (`SocketBindDeny`; socket activation), user manager with delegation (≥ 244) | `systemctl --version`, cgroup.controllers of user@ | orb only (257); Ubuntu ships 255 (package inspection) | yes | check-host FAIL |
 | cgroups v2 | unified; cpu, memory, pids delegated to user@dep-sandbox | `/sys/fs/cgroup` | orb only; the Ubuntu container has no systemd, so limits were **not** enforced there (fork-bomb test failed as expected) | yes | install-verifier and check-host FAIL |
 | subuid/subgid | ≥ 65536 IDs for dep-sandbox, no overlap; setuid newuidmap/newgidmap | `/etc/subuid`, file modes | orb; Ubuntu container (uidmap 4.13) | yes | check-host FAIL |
 | seccomp | kernel filter support; profile with default ERRNO loads | `/proc/sys/kernel/seccomp`, `podman info` | Ubuntu container: `dep-sandbox.json` loads with crun 1.14.1/libseccomp 2.5.5; unshare, mount, setns, keyctl, ptrace, bpf → EPERM, clone with namespace flags and clone3 → ENOSYS, subprocess works | yes | an unloadable profile fails the container (tested) |
 | AppArmor | enabled; podman/crun profiles for userns; container confinement per policy | `/sys/module/apparmor`, `/sys/kernel/security/apparmor/profiles` (`check-apparmor.sh`) | **not executed** (no AppArmor in the orb kernel); Podman's refusal of named profiles reproduced in the Ubuntu container | yes (policy) | policy `required`: FAIL; `accept-unconfined`: WARN, never PASS |
 | XFS project quotas | `prjquota`, projects 2001/2002 with hard limits | `findmnt`, `xfs_quota report` | orb (loop-mounted XFS, ENOSPC at the limit); xfsprogs 6.6 on Ubuntu not executed | yes | check-host FAIL; verifier refuses a work dir without quota |
-| pgvector | `docker.io/pgvector/pgvector:pg16` on a per-run internal network | image | orb (Photonics 11/11). Ubuntu container: **not completed**: Podman 4.9's rootless netns setup fails inside the nested container ("failed to mount runtime directory for rootless netns"), a nesting limitation not seen on hosts but unproven | yes | verification fails (infrastructure error) |
+| pgvector | `docker.io/pgvector/pgvector:pg16` on a per-run internal network | image | orb (Photonics 11/11; `check-testdb-network.sh` 12/12). Ubuntu container: **not completed**: Podman 4.9's rootless netns setup fails inside the nested container ("failed to mount runtime directory for rootless netns"), a nesting limitation not seen on hosts but unproven; host test: `check-testdb-network.sh` (Phase 2.6 Stage 5) | yes | verification fails (infrastructure error) |
 | uv / Python | Python 3.13 via uv in `/opt/dep-python` | `readlink` of the venv interpreter | Ubuntu container: noble has 3.12; the default uv location (root's home) made the proxy fail with "Permission denied"; fixed in install-verifier | yes | install-verifier FAIL |
 | Node / pnpm | inside the sandbox image (`node:24-bookworm-slim`), not on the host | image | orb (Photonics `pnpm install/build/test`) | yes | check fails |
 

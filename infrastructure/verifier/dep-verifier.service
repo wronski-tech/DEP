@@ -5,9 +5,16 @@
 # Phase 2.3 design, where the verifier ran Podman itself and needed newuidmap/newgidmap).
 [Unit]
 Description=DEP verifier (independent test verification)
-After=network-online.target user@@SUID@.service dep-sandbox-firewall.service
+After=network-online.target user@@SUID@.service dep-sandbox-firewall.service dep-egress.socket dep-egress.service
 Wants=network-online.target
 Requires=dep-sandbox-firewall.service
+# BindsTo (Phase 2.6.7, N4): the verifier runs only while systemd holds 127.0.0.1:3128 for the proxy. If
+# dep-egress.socket stops or fails (operator stop, start limit hit), systemd stops the verifier too, so
+# the port is never free while network checks may still try to use it.
+BindsTo=dep-egress.socket
+# A failing preflight (below) retries a few times, then the unit stays failed until an operator acts.
+StartLimitIntervalSec=900
+StartLimitBurst=3
 
 [Service]
 Type=simple
@@ -16,9 +23,36 @@ Group=dep-verifier
 SupplementaryGroups=dep-sandbox
 EnvironmentFile=/etc/dep-verifier/verifier.env
 Environment=HOME=/var/lib/dep-verifier
-Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=PATH=/usr/bin:/bin
 WorkingDirectory=/var/lib/dep-verifier
+# Fail-closed preflight, as root ("+": without this unit's user and sandboxing) before every start:
+# first the checkout must be root-owned and unwritable by anyone else (a copy of the trust check outside
+# the checkout, installed by install-verifier.sh), because the next steps run its code as root; then the
+# sandbox firewall must be in place before anything of dep-sandbox starts (Phase 2.6.13, A12-F5: the root
+# gate finds the table loaded exactly as installed, with the identity's uid set; "the firewall unit is
+# active" is not taken as proof -- and dep-sandbox's user manager has the same gate in its own
+# ExecStartPre); then dep-sandbox's Podman API must be up (check-host.sh reads Podman only through a
+# running service), then the full host preflight must exit 0. check-host.sh verifies these exact entries in
+# the effective unit. Exit 1 (a FAIL) or 3 (a critical control NOT TESTED, for example
+# AppArmor unsupported under DEP_APPARMOR_POLICY=required) keeps the verifier from starting. Results go
+# to the journal (journalctl -u dep-verifier).
+ExecStartPre=+/usr/local/libexec/dep/check-checkout-trust.sh @DEP_CHECKOUT@
+ExecStartPre=+/usr/local/libexec/dep/sandbox-cleanup.sh --gate
+ExecStartPre=+/usr/bin/systemctl --user -M dep-sandbox@ start dep-podman.service
+ExecStartPre=+@DEP_CHECKOUT@/infrastructure/security/check-host.sh
 ExecStart=@DEP_CHECKOUT@/apps/api/.venv/bin/python -m dep_api.verifier
+# B-F1 (Phase 2.6.9; hardened 2.6.11 and 2.6.13): after every stop, also a crash, SIGKILL or failed start,
+# root kills every process with a sandbox uid (dep-sandbox's and its subordinate uids, anywhere on the
+# host: the user-manager subtree by cgroup.kill, a /proc sweep, then kill(-1) as every sandbox uid) and
+# verifies none is left. The manager comes back on the next start through the ExecStartPre above (its gate
+# requires the firewall). A root-owned copy outside the checkout, like the trust check. systemd stops this
+# unit before dep-egress.socket and dep-sandbox-firewall.service (it is ordered after both).
+# check-verifier-unit.sh requires exactly this entry.
+ExecStopPost=+/usr/local/libexec/dep/sandbox-cleanup.sh
+TimeoutStartSec=300
+# The cleanup may wait up to 120 s for the lifecycle lock, then kills and verifies (Phase 2.6.17, C16-6: with
+# systemd's default 90 s it could be killed while it waits; it now marks the kill pending before it waits).
+TimeoutStopSec=300
 Restart=on-failure
 RestartSec=15
 

@@ -1,13 +1,23 @@
 # Socket-activated rootless Podman API of dep-sandbox (user service). Containers it starts live in
 # user@<dep-sandbox uid>.service, which must have the cpu, memory and pids controllers delegated
 # (check-host.sh checks it), so --memory, --cpus and --pids-limit take effect.
+# Installed by install-verifier.sh into /etc/systemd/user/ (root's; Phase 2.6.9, A-F2).
 [Unit]
 Description=Rootless Podman API for the DEP verifier
+ConditionUser=dep-sandbox
 Requires=dep-podman.socket
 After=dep-podman.socket
 
 [Service]
 Type=exec
+# Phase 2.6.9 (A-F4): pasta, slirp4netns and crun are looked up on PATH; never in /usr/local.
+Environment=PATH=/usr/bin:/usr/sbin:/bin:/sbin
+# Phase 2.6.9 (A-F2): the configuration is root's files in /etc/dep-sandbox. With CONTAINERS_CONF set,
+# Podman reads only that file: no user containers.conf and no containers.conf.d drop-ins (checked with
+# Podman 5.4.2). ~dep-sandbox/.config must stay dep-sandbox's: rootless Podman refuses to start when it
+# is not ("path ... exists and it is not owned by the current user").
+Environment=CONTAINERS_CONF=/etc/dep-sandbox/containers.conf
+Environment=CONTAINERS_STORAGE_CONF=/etc/dep-sandbox/storage.conf
 # --time=0: no idle exit, so containers are never orphaned by the API exiting mid-run.
 ExecStart=/usr/bin/podman system service --time=0
 Restart=on-failure

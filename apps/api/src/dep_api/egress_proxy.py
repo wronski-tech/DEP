@@ -8,7 +8,8 @@ checked, so a DNS answer cannot redirect a tunnel to an internal service. Everyt
 error and is logged. TLS is not intercepted: the proxy sees only host names and byte counts.
 
 It listens on the host's loopback only (127.0.0.1 or ::1; any other listen address is refused at
-startup) and answers only loopback peers. Containers reach it through pasta's gateway mapping
+startup) and answers only loopback peers. On the host it is socket-activated (dep-egress.socket): systemd
+holds the listening socket, and a passed socket on any other address or port stops the proxy. Containers reach it through pasta's gateway mapping
 (containers.conf `--map-gw`: the gateway address is translated to the host's 127.0.0.1), so it is never
 bound to a public interface; nftables additionally drops the port on every interface but `lo` and lets
 only dep-sandbox's sockets connect to it (docs/execution-plane.md, "Network").
@@ -28,6 +29,7 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from dep_api.logging import configure_logging
+from dep_api.sd_listen import inherited_socket
 
 log = logging.getLogger("dep.egress")
 
@@ -35,8 +37,10 @@ Resolver = Callable[[str, int], Awaitable[list[str]]]
 
 # Destinations never allowed, on top of ipaddress' own non-global classification (which already covers
 # RFC 1918, loopback, link-local including 169.254.169.254, CGNAT, documentation and reserved ranges).
+# "::/96" (Phase 2.6.9, B-F7): deprecated IPv4-compatible IPv6 addresses, such as ::a9fe:a9fe for
+# 169.254.169.254, which Python counts as global.
 _BLOCKED = [ipaddress.ip_network(n) for n in (
-    "0.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "fd00:ec2::/32", "64:ff9b::/96", "::ffff:0:0/96",
+    "0.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "fd00:ec2::/32", "64:ff9b::/96", "::ffff:0:0/96", "::/96",
 )]
 
 
@@ -244,8 +248,16 @@ async def main() -> None:
                         address_check=lambda a: address_allowed(a, denied),
                         max_connections=settings.max_connections, idle_timeout_s=settings.idle_timeout_s,
                         connect_timeout_s=settings.connect_timeout_s)
-    server = await asyncio.start_server(proxy.handle, settings.listen_host, settings.listen_port)
+    # Production: socket-activated (dep-egress.socket), so PID 1 holds 127.0.0.1:3128 even while this
+    # process restarts and no other local user can take the port; the unit forbids binding anything
+    # itself (SocketBindDeny=any). Without systemd (tests, throwaway instances) it binds by itself.
+    sock = inherited_socket(settings.listen_host, settings.listen_port)
+    if sock is not None:
+        server = await asyncio.start_server(proxy.handle, sock=sock)
+    else:
+        server = await asyncio.start_server(proxy.handle, settings.listen_host, settings.listen_port)
     log.info("egress proxy started", extra={"ctx": {"listen": f"{settings.listen_host}:{settings.listen_port}",
+                                                    "socket_activated": sock is not None,
                                                     "allowlist": proxy.allowlist}})
     async with server:
         await server.serve_forever()

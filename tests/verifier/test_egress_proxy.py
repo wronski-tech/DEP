@@ -41,6 +41,7 @@ def test_allowlist_matching(host: str, allowed: bool) -> None:
     ("169.254.169.254", False), ("100.100.100.200", False), ("100.64.0.1", False), ("fd00:ec2::254", False),
     ("fe80::1", False), ("fc00::1", False), ("0.0.0.0", False), ("::ffff:10.0.0.1", False),
     ("64:ff9b::a00:1", False), ("224.0.0.1", False),
+    ("::a9fe:a9fe", False), ("::7f00:1", False), ("::a00:1", False),   # IPv4-compatible (B-F7, 2.6.9)
 ])
 def test_only_public_addresses(addr: str, allowed: bool) -> None:
     assert address_allowed(addr) is allowed

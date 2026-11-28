@@ -62,8 +62,11 @@ class VerifierSettings(BaseSettings):
     work_quota_max_mb: int = Field(default=0, ge=0)
     min_free_mb: int = Field(default=2048, ge=0)
 
-    # Ephemeral PostgreSQL for the checks, on a per-run internal network; None disables it.
-    db_image: str | None = None
+    # Ephemeral PostgreSQL for the checks, on a per-run internal network; None disables it. Pinned by
+    # digest (a tag can be moved to other content after review): infrastructure/verifier/db-image.ref.
+    # registry/name@sha256:<64 hex>, anchored at both ends (the same grammar install-verifier.sh checks).
+    db_image: str | None = Field(default=None, pattern=r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?"
+                                 r"(/[a-z0-9]([a-z0-9._-]*[a-z0-9])?)+@sha256:[0-9a-f]{64}$")
     db_name: str = Field(default="test", pattern=r"^[a-z_][a-z0-9_]{0,62}$")
     db_url_scheme: Literal["postgresql", "postgresql+psycopg", "postgres"] = "postgresql"
     db_env_vars: list[str] = ["DATABASE_URL"]

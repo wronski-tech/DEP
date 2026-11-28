@@ -1,0 +1,16 @@
+# DEP egress proxy socket. Installed by install-verifier.sh (Phase 2.6.5). systemd (PID 1) creates and
+# holds 127.0.0.1:3128 for as long as this unit is active, also while dep-egress.service restarts or is
+# down, so no other local user can bind the port and impersonate the proxy (the sandbox's only path to
+# the internet). nftables still lets only dep-sandbox connect to it and drops it on every interface but lo.
+[Unit]
+Description=DEP egress proxy socket (127.0.0.1:3128, held by systemd)
+
+[Socket]
+ListenStream=127.0.0.1:3128
+Accept=no
+FreeBind=no
+ReusePort=no
+Service=dep-egress.service
+
+[Install]
+WantedBy=sockets.target
